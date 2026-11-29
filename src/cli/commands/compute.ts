@@ -11,8 +11,9 @@ import {
   COMPUTE_ALERT_TEXT, CREDIT_BLOCKS, CREDIT_LIFETIME_DAYS, CREDIT_TERMS, expiresInText, expiryText, IDLE_MINUTES_MAX, IDLE_MINUTES_MIN,
   parseMachineAsks, usd, type CreditBlock, type CreditLot, type LocalComputeState, type Quotes, type RentalView, type RentResult,
 } from "../../protocol/compute.ts";
+import { computeGoogle, renderGoogleComputeSummary } from "./compute-google.ts";
 
-const USAGE = "walkie compute quotes | rent <tier>[=count] … [--idle <minutes>] [--yes] | list | stop <id|all> [--yes] | credit [buy 50|200|1000] | handover object";
+const USAGE = "walkie compute quotes | rent <tier>[=count] … [--idle <minutes>] [--yes] | list | stop <id|all> [--yes] | credit [buy 50|200|1000] | handover object | google status|start|stop|adopt|keepalive|exec";
 
 /** "Each machine includes 1,024 GiB of outbound data per 730 hours, prorated by rented hours, then $0.02 per GiB." (the dashboard's words) */
 export function egressText(q: Quotes): string {
@@ -121,6 +122,9 @@ async function computeCommand(ctx: Ctx): Promise<number> {
   const sub = ctx.args.pos[0] ?? "list";
   const print = (v: unknown, text: string) => ctx.out(ctx.json ? JSON.stringify(v) : text);
   switch (sub) {
+    case "google":
+    case "colab":
+      return computeGoogle(ctx);
     case 'handover': {
       if (ctx.args.pos[1] !== 'object' || ctx.args.pos[2]) throw new UsageError(USAGE);
       const result = await adminCtx(ctx, 'object to compute account handover').client().computeHandoverObject();
@@ -134,7 +138,14 @@ async function computeCommand(ctx: Ctx): Promise<number> {
     }
     case "list": {
       const s = await ctx.client().computeState();
-      print({ rentals: s.rentals }, listText(s));
+      const g = await ctx.client().googleComputeState().catch(() => null);
+      if (ctx.json) {
+        ctx.out(JSON.stringify({ rentals: s.rentals, ...(g && g.accounts.length ? { google: g } : {}) }));
+      } else {
+        const rentalOut = listText(s);
+        const googleOut = g ? renderGoogleComputeSummary(g) : "";
+        ctx.out(googleOut ? `${rentalOut}\n\n${googleOut}` : rentalOut);
+      }
       return EXIT.ok;
     }
     case "credit": case "credits": {

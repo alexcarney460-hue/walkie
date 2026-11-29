@@ -309,12 +309,12 @@ describe("the app-server's process group is ended (Codex MEDIUM 6)", () => {
 
 describe("AccountsService: attempts minted and bound by the daemon", () => {
   /** A service with one recorded Codex account whose usage poll reports `available` resets. */
-  function setup(fx: ReturnType<typeof fakeCodex>, available = 2, walkieHome = mkdtempSync(join(root, "w-")), home = freshHome(), o: { clock?: () => number; onUsage?: () => void } = {}) {
+  function setup(fx: ReturnType<typeof fakeCodex>, available = 2, walkieHome = mkdtempSync(join(root, "w-")), home = freshHome(), o: { clock?: () => number; onUsage?: () => void; usageBody?: () => object } = {}) {
     const f = fakeFetch();
     let count = available;
     let status = 200;
     const usage = () => { o.onUsage?.(); return status === 200
-      ? new Response(JSON.stringify({ ...(fixture("codex-usage.json") as object), rate_limit_reset_credits: { available_count: count, applicable_available_count: count } }), { status: 200 })
+      ? new Response(JSON.stringify({ ...(o.usageBody?.() ?? fixture("codex-usage.json") as object), rate_limit_reset_credits: { available_count: count, applicable_available_count: count } }), { status: 200 })
       : new Response("{}", { status, headers: { "Retry-After": "3600" } }); };
     f.respond.set(USAGE_URLS.codex, usage);
     const svc = new AccountsService(walkieHome, log, () => undefined, { home, fetch: f.fetch, keychain: noKeychain, codexAppServer: fx.launcher, tickMs: 3_600_000, ...(o.clock ? { clock: o.clock } : {}) });
@@ -579,6 +579,26 @@ describe("AccountsService: attempts minted and bound by the daemon", () => {
     const { id: attempt } = held.svc.prepareReset(held.id("codex"));
     expect((await held.svc.useReset(held.id("codex"), attempt)).outcome).toBe("reset");
     expect(codexPolls()).toBe(polls);
+  });
+
+  test("a failed reset-triggered read holds through its Retry-After; a past reset causes no extra read", async () => {
+    let now = Date.now();
+    const reset = now + 2 * 60_000;
+    const env = setup(fakeCodex(), 2, undefined, undefined, { clock: () => now, usageBody: () => ({
+      rate_limit: { primary_window: { used_percent: 50, limit_window_seconds: 18_000, reset_at: Math.floor(reset / 1000) } },
+    }) });
+    const polls = () => env.f.calls.filter((u) => u === USAGE_URLS.codex).length;
+    await env.svc.tick();
+    expect(polls()).toBe(1);
+    now = reset + 60_000;
+    env.setStatus(429);
+    await env.svc.tick();
+    expect(polls()).toBe(2);
+    expect(env.svc.refresh(env.id("codex"))).toBe("held");
+    now += 30 * 60_000;
+    await env.svc.tick();
+    expect(polls()).toBe(2);
+    expect(env.svc.snapshot().accounts.find((a) => a.id === env.id("codex"))?.usage?.check_reason).toBe("rate_limited");
   });
 
   test("a Retry-After hold survives a discovery pass and a restart (RESET-3)", async () => {

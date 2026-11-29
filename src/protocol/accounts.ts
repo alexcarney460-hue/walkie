@@ -8,9 +8,28 @@
 import { z } from "zod";
 import type { TeamPolicy } from "./pool-rules.ts";
 
-export const PROVIDERS = ["claude", "codex", "kimi", "grok"] as const;
+export const LEGACY_PROVIDERS = ["claude", "codex", "kimi", "grok"] as const;
+export const PROVIDERS = ["claude", "codex", "kimi", "grok", "google"] as const;
 export const AccountProvider = z.enum(PROVIDERS);
 export type AccountProvider = z.infer<typeof AccountProvider>;
+
+export const GOOGLE_ACCELERATORS = ["NONE", "T4", "L4", "G4", "A100", "H100", "V5E1", "V6E1"] as const;
+export const GoogleAccelerator = z.enum(GOOGLE_ACCELERATORS);
+export type GoogleAccelerator = z.infer<typeof GoogleAccelerator>;
+
+/**
+ * Compute bundled with a provider account (Google Colab CCUs & GPU/TPU VMs). Strictly numbers and enums:
+ * never a token, endpoint ID, proxy URL or raw provider string. Additive on AccountSummary / PeerVv.google_accounts.
+ */
+export const AccountCompute = z.object({
+  ccu_balance: z.number().min(0).max(10_000_000),
+  burn_per_hour: z.number().min(0).max(100_000),
+  active_vms: z.number().int().min(0).max(64),
+  eligible_gpus: z.array(GoogleAccelerator).max(16),
+  eligible_tpus: z.array(GoogleAccelerator).max(16),
+  active_accelerators: z.array(GoogleAccelerator).max(64).optional().catch(undefined),
+});
+export type AccountCompute = z.infer<typeof AccountCompute>;
 
 /** session = the rolling 5-hour window; weekly = the 7-day window; weekly_model = a 7-day window for one model. */
 export const WindowKind = z.enum(["session", "weekly", "weekly_model", "other"]);
@@ -22,14 +41,16 @@ export type UsageState = z.infer<typeof UsageState>;
 
 export const UsageReason = z.enum([
   "no_usage_api", "token_expiring", "no_token", "keychain_unavailable", "api_key_login", "http_error", "rate_limited",
-  "login_expired", "limit_reached", "identity_pending", "not_polled", "token_login",
+  "login_expired", "limit_reached", "identity_pending", "not_polled", "token_login", "reading_now",
 ]);
 export type UsageReason = z.infer<typeof UsageReason>;
 
 export const UsageSource = z.enum(["api", "session", "log", "none"]);
 export type UsageSource = z.infer<typeof UsageSource>;
 
-export const MAX_ACCOUNTS_PER_NODE = 16;
+export const MAX_ACCOUNTS_PER_NODE = 64;
+/** Wire limit for pre-upgrade peers (`v0.2.0-pre.16`..`pre.21`) whose PeerVv.accounts enforces max 16. */
+export const MAX_PEER_ACCOUNTS_PER_NODE = 16;
 export const MAX_WINDOWS = 6;
 export const MAX_ACCOUNT_AGENTS = 32;
 /** Unix ms far beyond any real reset (year ~3084); keeps a peer from sending absurd numbers. */
@@ -41,8 +62,8 @@ const MAX_TS = 2 ** 45;
 /** maskEmail's output: at most two characters of the local part and of the domain, then the TLD. */
 export const MASKED_EMAIL_RE = /^[A-Za-z0-9]{1,2}\*\*\*@[A-Za-z0-9]{1,2}\*\*\*(?:\.[A-Za-z]{1,6})?$/;
 /** The labels used when there is no email (Token login: a session on an environment token, account unknown). */
-export const PROVIDER_LABELS = ["Claude account", "ChatGPT account", "Kimi account", "Grok account", "Token login"] as const;
-export const PLAN_RE = /^(?:Free|Go|Plus|Pro|Max|Max [0-9]{1,3}x|Team|Business|Enterprise|Edu)$/;
+export const PROVIDER_LABELS = ["Claude account", "ChatGPT account", "Kimi account", "Grok account", "Google account", "Token login"] as const;
+export const PLAN_RE = /^(?:Free|Go|Plus|Pro|Pro\+|Ultra|AI Pro|AI Ultra|Max|Max [0-9]{1,3}x|Team|Business|Enterprise|Edu)$/;
 export const MODEL_SCOPE_RE = /^[A-Z][a-z]{1,15}(?: [0-9]{1,2}(?:\.[0-9]{1,2})?)?$/;
 const FIXED_LABELS: ReadonlySet<string> = new Set(PROVIDER_LABELS);
 
@@ -88,6 +109,10 @@ export const AccountUsage = z.object({
   at: Ts,
   state: UsageState,
   reason: UsageReason.nullable(),
+  /** A failed check after this successful reading; its original time and windows remain intact. */
+  check_reason: UsageReason.optional().catch(undefined),
+  /** The service returned a non-JSON page; additive so older peers still accept this reading. */
+  error_page: z.literal(true).optional().catch(undefined),
   source: UsageSource,
   windows: z.array(AccountWindow).max(MAX_WINDOWS),
   /** exhausted: when the limit lifts, if known. */
@@ -99,6 +124,11 @@ export const AccountUsage = z.object({
   until_reported: z.literal(true).optional().catch(undefined),
   /** Limit resets on the account, when the provider reports them (optional: pre-RESET-1 peers omit it). */
   resets: AccountResets.optional(),
+  /**
+   * WALK-201 round 8: for an account that is both this machine's own login and a vault entry, which credential the
+   * meter was read with ("direct": the machine's own login, "vault": the vault copy). Additive; older peers omit it.
+   */
+  via: z.enum(["direct", "vault"]).optional().catch(undefined),
 });
 export type AccountUsage = z.infer<typeof AccountUsage>;
 
@@ -144,6 +174,8 @@ export const AccountVault = z.object({
    * dropped once the owner replaces it (round 2, Codex 8). Not a secret.
    */
   gen: z.string().regex(/^[0-9a-f]{1,32}$/).optional(),
+  /** When this vault credential was added; orders different generations across machines. Older peers omit it. */
+  credential_at: Ts.optional().catch(undefined),
   /**
    * COMPANY POOL (additive): this machine lends the login to every member's machines right now (the team's pool is on
    * and its person has not marked it personal). Its `policy` is unchanged (released peers read that).
@@ -151,6 +183,8 @@ export const AccountVault = z.object({
   company: z.literal(true).optional().catch(undefined),
   /** COMPANY POOL (additive): its person keeps it out of the pool (`walkie accounts personal`). */
   personal: z.literal(true).optional().catch(undefined),
+  /** The holder's most recent renewal of this credential failed. */
+  renew_failed: z.literal(true).optional().catch(undefined),
   /**
    * COMPANY POOL (additive): since when this machine is the account's home (the machine borrowers lease it from):
    * when it was added, or when its person promoted this machine's own login of it. The newest online one lends.
@@ -182,6 +216,8 @@ export const AccountSummary = z.object({
   /** Last time a session was seen using it (reporting node's clock). */
   last_seen: Ts,
   vault: AccountVault.optional(),
+  /** A newer direct login of this account supersedes the stored Codex vault copy. */
+  vault_needs_import: z.boolean().optional(),
   /** Digest of the Codex refresh token, for detecting copied logins on another machine; never the token. */
   fingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   /**
@@ -189,6 +225,8 @@ export const AccountSummary = z.object({
    * strip it (zod objects drop unknown keys); a malformed list is dropped on its own, never the snapshot.
    */
   clock: z.array(ResetClock).max(MAX_CLOCK).optional().catch(undefined),
+  /** Bundled account compute summary (Google Colab CCUs & active VMs). Numbers and enums only. */
+  compute: AccountCompute.optional().catch(undefined),
 });
 export type AccountSummary = z.infer<typeof AccountSummary>;
 
@@ -222,16 +260,59 @@ export const AccountsSnapshot = z.object({
 });
 export type AccountsSnapshot = z.infer<typeof AccountsSnapshot>;
 
+const LEGACY_SET: ReadonlySet<string> = new Set(LEGACY_PROVIDERS);
+
+/**
+ * Splits a machine's AccountsSnapshot for `/peer/v1/vv` so pre-Google peers (`v0.2.0-pre.19`..`pre.21`, whose
+ * `AccountProvider` enum accepts only claude/codex/kimi/grok) keep accepting `accounts` without dropping the whole
+ * list, while upgraded peers merge the additive `google_accounts` snapshot too.
+ */
+export function splitAccountsSnapshotForPeer(snap: AccountsSnapshot | null): {
+  accounts?: AccountsSnapshot;
+  google_accounts?: AccountsSnapshot;
+} {
+  if (!snap) return {};
+  const legacyAccounts = snap.accounts
+    .filter((a) => LEGACY_SET.has(a.provider))
+    .slice(0, MAX_PEER_ACCOUNTS_PER_NODE)
+    .map(({ compute: _compute, ...rest }) => rest);
+  const googleAccounts = snap.accounts
+    .filter((a) => a.provider === "google")
+    .slice(0, MAX_PEER_ACCOUNTS_PER_NODE);
+  const hasLegacyPayload = legacyAccounts.length > 0 || (snap.leases?.length ?? 0) > 0 || !!snap.team_policy || googleAccounts.length === 0;
+  return {
+    ...(hasLegacyPayload ? {
+      accounts: {
+        at: snap.at,
+        accounts: legacyAccounts,
+        ...(snap.leases?.length ? { leases: snap.leases } : {}),
+        ...(snap.team_policy ? { team_policy: snap.team_policy } : {}),
+      },
+    } : {}),
+    ...(googleAccounts.length > 0 ? {
+      google_accounts: {
+        at: snap.at,
+        accounts: googleAccounts,
+      },
+    } : {}),
+  };
+}
+
 /** One machine that has an account (an account can be logged in on several of its owner's machines). */
 export interface AccountMachineView {
   node_id: string; hostname: string; handle: string; online: boolean; self: boolean; agents: string[];
-  /** The reading THIS machine reported (on this node's clock), or null. An agent's chip uses its own machine's. */
+  /** Last contact when this machine is offline, on the viewer's clock. */
+  offline_since?: number;
+  /** The reading THIS machine reported (on this node's clock), or null. An agent's chip uses it unless the same owner's machine has a newer measurement and this reading is measured or rate-limited. */
   usage: AccountUsage | null;
   /** ACCOUNTS-2: this machine holds the account in its vault. */
   vault?: AccountVault;
+  vault_needs_import?: boolean;
   fingerprint?: string;
   /** RESET-CLOCK-1: the reset times this machine remembers (on this node's clock). */
   clock?: ResetClock[];
+  /** Bundled account compute summary reported by this machine (Google Colab CCUs & active VMs). */
+  compute?: AccountCompute;
 }
 
 /** ACCOUNTS-2: a wrapped session on some machine running on this account. */
@@ -265,6 +346,8 @@ export interface AccountView {
   usage: AccountUsage | null;
   /** The machine that took that reading. */
   usage_host: string | null;
+  /** Stable machine identity for the reading (hostnames may collide across members). */
+  usage_node_id?: string | null;
   last_seen: number;
   /** ACCOUNTS-2: the owner's machines that hold it in a vault (switchable), with their policy. */
   vault?: AccountVault | null;
@@ -275,6 +358,8 @@ export interface AccountView {
    * dashboard and `walkie accounts` count down from it on their own.
    */
   clock?: ResetClock[];
+  /** Bundled account compute summary from the freshest reporting machine (Google Colab CCUs & active VMs). */
+  compute?: AccountCompute;
 }
 
 /** What a reset attempt came to. Only "reset" spent one for sure; "unconfirmed" may have. */

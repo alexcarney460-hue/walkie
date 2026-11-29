@@ -7,6 +7,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { FULL_REDACTION_MAX, redactSecrets } from "../../protocol/safety.ts";
 import { learningTextUnsafe } from "./learning.ts";
+import { EligibilityCache } from "./eligibility-cache.ts";
 
 export interface ClaudeMemSettings {
   enabled: boolean;
@@ -143,12 +144,25 @@ function opened(settings: ClaudeMemSettings, home: string, deps: Deps): Opened {
   }
 }
 
-function safeObservation(row: Observation, deps: Deps): boolean {
+function safeObservation(row: Observation, deps: Deps, deduplicate = false): boolean {
   const fields = [row.project, row.type, row.title, row.subtitle, row.narrative,
     row.text, row.facts, row.concepts].map((value) => value ?? "");
   const content = fields.join("\n");
   if (content.length > FULL_REDACTION_MAX) return false;
-  return fields.map((value) => safeField(value, deps)).every(Boolean) && safeField(content, deps);
+  // The built-in checks are pure; repeated identical fields have the same verdict. Keep the joined-field check,
+  // which catches unsafe content split across fields, and never deduplicate injected verifiers.
+  const checks = deduplicate && !deps.classify && !deps.scrub ? [...new Set(fields)] : fields;
+  return checks.map((value) => safeField(value, deps)).every(Boolean) && safeField(content, deps);
+}
+
+// The built-in verifier is fixed for the life of this process. Injected verifiers bypass this cache entirely.
+const eligibilityCache = new EligibilityCache<Observation>((row) => safeObservation(row, {}, true), 50_000);
+
+function cachedSafeObservation(row: Observation): boolean {
+  const fields = [row.project, row.type, row.title, row.subtitle, row.narrative, row.text, row.facts, row.concepts];
+  const size = fields.reduce<number>((sum, value) => sum + (value?.length ?? 0), fields.length - 1);
+  if (size > FULL_REDACTION_MAX) return false;
+  return eligibilityCache.safe(row.id, row);
 }
 
 function safeField(value: string, deps: Deps): boolean {
@@ -256,7 +270,7 @@ export function claudeMemEligible(settings: ClaudeMemSettings, home = homedir(),
           FROM observations WHERE project IN (${placeholders}) AND id > ? ORDER BY id LIMIT ?`)
           .all(...projects, after, MAX_CANDIDATES);
         if (!page.length) break;
-        for (const row of page) if (fresh(row, settings, now) && safeObservation(row, deps)) {
+        for (const row of page) if (fresh(row, settings, now) && (deps.classify || deps.scrub || deps.open ? safeObservation(row, deps) : cachedSafeObservation(row))) {
           ids.push(row.id);
           revision.update(JSON.stringify(row));
         }

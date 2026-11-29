@@ -21,7 +21,7 @@ import { aadFor, openAtRest, sealAtRest } from "./seal.ts";
 import { codexAccessOnly, codexLeaseCopy, type CodexAccess } from "./codex-access.ts";
 import { readVaultCredential } from "./vault-path.ts";
 
-export const VAULT_PROVIDERS = ["claude", "codex", "kimi"] as const;
+export const VAULT_PROVIDERS = ["claude", "codex", "kimi", "google"] as const;
 export type VaultProvider = (typeof VAULT_PROVIDERS)[number];
 /**
  * local = this machine only (default) · own = also the owner's other machines · shared = also named teammates. The
@@ -148,7 +148,7 @@ export class Vault {
       let share: string[] = [];
       try { share = (JSON.parse(d.share_with) as unknown[]).filter((h): h is string => typeof h === "string" && HANDLE_RE.test(h)); } catch { /* none */ }
       return [{
-        id: d.id, provider: d.provider, label: validLabel(d.label) ? d.label : d.provider === "claude" ? "Claude account" : d.provider === "kimi" ? "Kimi account" : "ChatGPT account",
+        id: d.id, provider: d.provider, label: validLabel(d.label) ? d.label : d.provider === "claude" ? "Claude account" : d.provider === "kimi" ? "Kimi account" : d.provider === "google" ? "Google account" : "ChatGPT account",
         plan: d.plan && PLAN_RE.test(d.plan) ? d.plan : null, policy: d.policy, share_with: share, created_at: d.created_at,
         expires_at: d.expires_at, home: d.home, linked: d.linked === 1, gen: d.gen, home_at: d.home_at ?? d.created_at, personal: d.personal === 1,
       }];
@@ -265,10 +265,38 @@ export class Vault {
     return this.get(a.id) as VaultEntry;
   }
 
+  /** Rotate one existing credential without losing its sharing and personal policy. */
+  replaceCodex(a: { id: string; expectedGen: string; label: string; plan: string | null; home: string; now?: number }): VaultEntry {
+    if (!validLabel(a.label)) throw new Error("invalid account label");
+    const now = a.now ?? Date.now();
+    const changed = this.db.query("UPDATE accounts SET label = ?, plan = ?, home = ?, created_at = ?, gen = ? WHERE id = ? AND provider = 'codex' AND gen = ?")
+      .run(a.label, a.plan && PLAN_RE.test(a.plan) ? a.plan : null, a.home, now, randomBytes(8).toString("hex"), a.id, a.expectedGen).changes;
+    if (changed !== 1) throw new Error("Codex vault credential changed during replacement");
+    return this.get(a.id) as VaultEntry;
+  }
+
+  async replaceClaude(a: { id: string; expectedGen: string; label: string; plan: string | null; token: string; now?: number }): Promise<VaultEntry> {
+    if (!SETUP_TOKEN_RE.test(a.token) || !validLabel(a.label)) throw new Error("invalid Claude vault credential");
+    const now = a.now ?? Date.now();
+    const blob = sealAtRest(await this.key(true), a.token, aadFor(this.vaultId, a.id, "claude"));
+    const changed = this.db.query("UPDATE accounts SET label = ?, plan = ?, created_at = ?, expires_at = ?, secret = ?, gen = ? WHERE id = ? AND provider = 'claude' AND gen = ?")
+      .run(a.label, a.plan && PLAN_RE.test(a.plan) ? a.plan : null, now, now + SETUP_TOKEN_TTL_MS, blob, randomBytes(8).toString("hex"), a.id, a.expectedGen).changes;
+    if (changed !== 1) throw new Error("Claude vault credential changed during replacement");
+    return this.get(a.id) as VaultEntry;
+  }
+
   addKimi(a: { id: string; label: string; plan: string | null; home: string; now?: number }): VaultEntry {
     if (!/^[0-9a-f]{24}$/.test(a.id) || !validLabel(a.label)) throw new Error("invalid Kimi account");
     this.checkRoom(a.id);
     this.db.query("INSERT INTO accounts (id, provider, label, plan, policy, share_with, created_at, expires_at, secret, home, linked, gen) VALUES (?, 'kimi', ?, ?, 'local', '[]', ?, NULL, NULL, ?, 0, ?)")
+      .run(a.id, a.label, a.plan && PLAN_RE.test(a.plan) ? a.plan : null, a.now ?? Date.now(), a.home, randomBytes(8).toString("hex"));
+    return this.get(a.id) as VaultEntry;
+  }
+
+  addGoogle(a: { id: string; label: string; plan: string | null; home: string; now?: number }): VaultEntry {
+    if (!/^[0-9a-f]{24}$/.test(a.id) || !validLabel(a.label)) throw new Error("invalid Google account");
+    this.checkRoom(a.id);
+    this.db.query("INSERT INTO accounts (id, provider, label, plan, policy, share_with, created_at, expires_at, secret, home, linked, gen) VALUES (?, 'google', ?, ?, 'local', '[]', ?, NULL, NULL, ?, 1, ?)")
       .run(a.id, a.label, a.plan && PLAN_RE.test(a.plan) ? a.plan : null, a.now ?? Date.now(), a.home, randomBytes(8).toString("hex"));
     return this.get(a.id) as VaultEntry;
   }
@@ -284,6 +312,7 @@ export class Vault {
     const e = this.get(id);
     if (!e) throw new Error("no such account in the vault");
     if (e.provider === "kimi" && policy !== "local") throw new Error("Kimi's rotating token stays on the machine holding its vault login");
+    if (e.provider === "google" && policy !== "local") throw new Error("Google OAuth refresh tokens stay on the machine holding the vault login");
     // COMPANY POOL: a Codex login may be lent too — as an access-only lease (codex-access.ts); its refresh token never
     // leaves this machine, so this machine stays its only refresher.
     const share = policy === "shared" ? [...new Set(shareWith)] : [];

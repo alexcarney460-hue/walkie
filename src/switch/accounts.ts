@@ -10,6 +10,7 @@ import { AccountUsage, DEFAULT_TEAM_POLICY, type AccountView, type AccountVault,
 import { activeLeases, markKey, readMarks, readSessionReadings } from "../accounts/leases.ts";
 import type { Candidate } from "../accounts/select.ts";
 import { Vault, type VaultEntry } from "../accounts/vault/vault.ts";
+import { codexFingerprint, codexVaultSuperseded } from "../accounts/vault/import.ts";
 import { codexBaseHome, syncCodexHome } from "../accounts/vault/codex-home.ts";
 import { removeLeaseHome, sweepLeaseHomes, writeLeaseHome } from "../accounts/vault/codex-lease-home.ts";
 import { validClock } from "../accounts/clock.ts";
@@ -52,17 +53,34 @@ function savedRecords(walkieHome: string): z.infer<typeof SavedFile>["records"] 
   }
 }
 
+export function usableEntries(entries: readonly VaultEntry[], walkieHome: string): VaultEntry[] {
+  const tracked = savedRecords(walkieHome);
+  return entries.filter((entry) => (entry.provider !== "codex" || !!(entry.home && codexFingerprint(entry.home, walkieHome)))
+    && !tracked.some((row) => row.id === entry.id && row.vault !== true
+    && row.provider === "codex" && typeof row.dir === "string"
+    && codexVaultSuperseded(entry, { provider: "codex", dir: row.dir, isDefault: row.is_default === true }, walkieHome)));
+}
+
 /** The last readings the daemon saved (accounts.json), by account id. */
-export function savedReadings(walkieHome: string): Map<string, AccountUsage> {
+function currentRecord(r: z.infer<typeof SavedFile>["records"][number], entries?: readonly VaultEntry[]): boolean {
+  const e = entries?.find((item) => item.id === r.id);
+  if (e) return r.vault === true && r.gen === e.gen;
+  if (r.provider === "codex" && r.vault !== true) return typeof r.fingerprint === "string"
+    && typeof r.dir === "string" && codexFingerprint(r.dir) === r.fingerprint;
+  return true;
+}
+
+export function savedReadings(walkieHome: string, entries?: readonly VaultEntry[]): Map<string, AccountUsage> {
   const out = new Map<string, AccountUsage>();
-  for (const r of savedRecords(walkieHome)) if (r.reading) out.set(r.id, r.reading);
+  for (const r of savedRecords(walkieHome)) if (r.reading && currentRecord(r, entries)) out.set(r.id, r.reading);
   return out;
 }
 
 /** RESET-CLOCK-1: the reset times the daemon remembered (accounts.json), by account id (validated entry by entry). */
-export function savedClocks(walkieHome: string): Map<string, ResetClock[]> {
+export function savedClocks(walkieHome: string, entries?: readonly VaultEntry[]): Map<string, ResetClock[]> {
   const out = new Map<string, ResetClock[]>();
   for (const r of savedRecords(walkieHome)) {
+    if (!currentRecord(r, entries)) continue;
     const c = validClock(r.clock);
     if (c.length) out.set(r.id, c);
   }
@@ -122,7 +140,8 @@ export function candidatesFrom(o: {
   for (const e of o.entries) {
     if (e.provider !== o.provider) continue;
     local.add(e.id);
-    const mine = me !== null ? o.pooled?.accounts.find((v) => v.id === e.id && v.owners.includes(me)) : undefined;
+    const mine = me !== null ? o.pooled?.accounts.find((v) => v.id === e.id && v.owners.includes(me)
+      && !v.machines.some((m) => m.vault?.gen && m.vault.gen !== e.gen && m.self)) : undefined;
     const usage = freshest([mine?.usage && !meterless(mine.usage) ? mine.usage : null, o.saved.get(e.id) ?? null, o.sessions?.[e.id] ?? null]) ?? mine?.usage ?? null;
     const clock = mine?.clock ?? o.clocks?.get(e.id);
     out.push({
@@ -149,7 +168,7 @@ export function candidatesFrom(o: {
         if (seen.has(key)) continue;
         // The lenders: online machines of the owner that may lend here, whose own copy does not need a re-login; the
         // newest home (promotion) first, the others kept as alternatives when it fails (Codex p8 MEDIUM 4).
-        const holders = v.machines.filter((m) => !m.self && m.online && m.usage?.state !== "relogin" && mayLease(m.vault, owner, me, team, role))
+        const holders = v.machines.filter((m) => !m.self && m.online && m.usage?.state !== "relogin" && m.vault?.renew_failed !== true && mayLease(m.vault, owner, me, team, role))
           .sort((a, b) => (b.vault?.home_at ?? 0) - (a.vault?.home_at ?? 0));
         const holder = holders[0];
         // A teammate's login: through the company pool, or (shared) only with the borrower's opt-in.
@@ -200,14 +219,14 @@ export function defaultSource(walkieHome: string, env: NodeJS.ProcessEnv = proce
   return {
     hasAccounts(provider) {
       if (!Vault.exists(walkieHome)) return false;
-      return (openVault()?.list() ?? []).some((e) => e.provider === provider);
+      return usableEntries(openVault()?.list() ?? [], walkieHome).some((e) => e.provider === provider);
     },
     async available(provider, now) {
       if (this.hasAccounts(provider)) return true;
       return (await this.gather(provider, now)).length > 0;
     },
     async gather(provider, now) {
-      const entries = openVault()?.list() ?? [];
+      const entries = usableEntries(openVault()?.list() ?? [], walkieHome);
       let pooled: PooledView | null = null;
       try {
         const [acc, me] = await Promise.all([client.accounts(), client.me().catch(() => null)]);
@@ -215,7 +234,10 @@ export function defaultSource(walkieHome: string, env: NodeJS.ProcessEnv = proce
       } catch { /* daemon down or not in a team: the vault alone */ }
       const localLeases = new Map<string, number>();
       for (const l of activeLeases(walkieHome)) localLeases.set(l.account, (localLeases.get(l.account) ?? 0) + 1);
-      return candidatesFrom({ provider, entries, pooled, saved: savedReadings(walkieHome), marks: readMarks(walkieHome, now), localLeases, sessions: readSessionReadings(walkieHome, now), borrow: borrowOn(walkieHome), clocks: savedClocks(walkieHome) });
+      const current = new Set(savedRecords(walkieHome).filter((r) => currentRecord(r, entries)).map((r) => r.id));
+      const expected = Object.fromEntries(entries.map((e) => [e.id, e.gen]));
+      const sessions = Object.fromEntries(Object.entries(readSessionReadings(walkieHome, now, expected)).filter(([id]) => current.has(id)));
+      return candidatesFrom({ provider, entries, pooled, saved: savedReadings(walkieHome, entries), marks: readMarks(walkieHome, now), localLeases, sessions, borrow: borrowOn(walkieHome), clocks: savedClocks(walkieHome, entries) });
     },
     async credentials(c, agent) {
       if (c.source === "peer") {
@@ -240,6 +262,10 @@ export function defaultSource(walkieHome: string, env: NodeJS.ProcessEnv = proce
       const v = openVault();
       const e = v?.get(c.id);
       if (!v || !e) throw new Error("that account is no longer in the vault");
+      if (e.provider === "codex" && e.home && !codexFingerprint(e.home, walkieHome)) {
+        throw new Error("the saved Codex login is unreadable; check its vault credential on this machine");
+      }
+      if (!usableEntries([e], walkieHome).length) throw new Error("a newer login is on this machine; run walkie accounts import to replace the vault copy");
       if (e.provider === "claude") return { token: await v.claudeToken(e.id) };
       if (!e.home) throw new Error("the vault Codex account has no home directory");
       syncCodexHome(e.home, codexBaseHome(walkieHome, env));

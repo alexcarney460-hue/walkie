@@ -17,6 +17,7 @@ const ADMIN_BODY_MS = 10_000;
 import type { Server } from "bun";
 import { nodeIdFromPubkey } from "../protocol/ids.ts";
 import { jsonDepthOk, stubOf } from "../protocol/header.ts";
+import { splitAccountsSnapshotForPeer } from "../protocol/accounts.ts";
 import {
   AgentName, ChannelName, EventId, MAX_IDS_PER_FETCH, NodeId, PEER_PAGE_BUDGET, PeerEventsPush, PeerJoinReq, PeerVvRelay, RosterRequest,
   type Event, type PeerHello, type PeerJoinRes, type PeerOwnerAddr, type PeerPushRes,
@@ -366,7 +367,7 @@ export class PeerApi {
         capabilities: { version: VERSION, caps: [SEATS_V2_CAP, SEATS_CODEX_OSS_CAP, PEER_SIG_CAP, SSH_REVOCATION_CAP, LEASE_LAUNCHER_CAP] },
         ...(online.length ? { online } : {}),
         ...(core.publishedStats() ? { stats: core.publishedStats() } : {}),
-        ...(core.accounts ? { accounts: core.accounts } : {}), // ACCOUNTS-1: this machine's accounts + usage (PROTOCOL §3)
+        ...splitAccountsSnapshotForPeer(core.accounts), // ACCOUNTS-1 + Google accounts (wire-compatible with pre-Google peers)
         ...(core.poolShare?.() ? { pool: core.poolShare() } : {}), // WALKIE-POOL-2: split-run sharing (PROTOCOL §3)
       };
       const challenge = req.headers.get("x-walkie-vv-challenge") ?? "";

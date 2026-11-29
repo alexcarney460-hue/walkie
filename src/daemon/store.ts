@@ -7,6 +7,7 @@ import { AgentTable } from "./agent-table.ts";
 import { indexedClaim } from "./orchestrator/schedule-claims.ts";
 
 import { FleetLinkRegistry, ensureFleetLinkSchema } from "./fleet-link-registry.ts";
+import { WalSync } from "./wal-sync.ts";
 
 const ROSTER_KIND_SQL = "('team.create','team.member','team.node','channel.upsert','team.authority','team.license','team.integration')";
 
@@ -302,20 +303,30 @@ export class Store {
   private deferred: (() => void)[] = [];
   private readonly hooks: TxHook[] = [];
   private syncMode: "NORMAL" | "FULL" = "NORMAL";
+  /** Fsync of this node's own commits, off the event loop (wal-sync.ts). */
+  private readonly wal: WalSync;
   private vvCache: Record<string, number> | null = null;
   /** `agents_latest` in memory (agent-table.ts): every write to the table below goes through this store, which mirrors it. */
   private readonly agentTable = new AgentTable(
     () => this.db.query<AgentRow, []>("SELECT * FROM agents_latest ORDER BY handle, node, agent").all());
+  private eventCountCache: number | null = null;
+  private _seatsGen = 0;
+  private _asksGen = 0;
+  private asksCache: { gen: number; rows: (EventRow & { received_at: number })[]; replies: Map<string, EventRow[]> } | null = null;
+
+  get seatsGen(): number { return this._seatsGen; }
+  get asksGen(): number { return this._asksGen; }
 
   constructor(path: string) {
     this.db = new Database(path, { create: true, strict: true });
-    // Durability (FINAL Codex 3): a transaction that writes an event THIS node signed (and so allocates
-    // its seq) commits with synchronous=FULL, so the row is on disk before it is acknowledged and pushed:
-    // under NORMAL a WAL commit can be lost to a power cut, after which the node would sign different
-    // content under the same seq and peers would hold a conflicting first copy forever. Other rows
-    // (peers' events, verdicts, caches) stay NORMAL: a lost one is simply pulled again. SQLite refuses
-    // to change the safety level inside a transaction, so the mode is chosen before one starts.
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    this.wal = new WalSync(path);
+    // Durability (FINAL Codex 3, DAEMON-STALL): a commit stays synchronous=NORMAL so it does not fsync
+    // on this thread. synchronous=FULL (and macOS F_FULLFSYNC, which SQLite uses when fullfsync is on)
+    // blocked the daemon's one thread for seconds when the disk was busy, which is what memory pressure
+    // does. fullfsync stays off so a later checkpoint doesn't use F_FULLFSYNC either. This node's own
+    // event is fsynced by WalSync before peers are told (core.ts); a power cut before that loses it
+    // only locally, so the seq is not reused under different content. Peers' events were already NORMAL.
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -64000; PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY;");
     this.migrate();
     ensureFleetLinkSchema(this.db);
     this.links = new FleetLinkRegistry(this.db);
@@ -324,14 +335,17 @@ export class Store {
   /** The roster authority's fleet links (FLEET-LINK-1): local, never replicated. */
   readonly links: FleetLinkRegistry;
 
-  private setSync(mode: "NORMAL" | "FULL"): void {
-    if (mode === this.syncMode) return;
-    this.db.exec(`PRAGMA synchronous = ${mode}`);
-    this.syncMode = mode;
-  }
-
-  /** The current safety level (tests). */
+  /** The current safety level (tests). Commits stay NORMAL; the WAL barrier is off this thread. */
   get synchronous(): "NORMAL" | "FULL" { return this.syncMode; }
+
+  /** This node's commit is in the WAL. Peers wait on `whenDurable` of the returned generation. */
+  noteDurable(): number { return this.wal.note(); }
+
+  /** Resolves once `gen` (default: every note so far) has been fsynced off the event loop. */
+  whenDurable(gen?: number): Promise<void> { return this.wal.whenDurable(gen); }
+
+  /** Tests: stall or replace the disk barrier. */
+  setDurableBarrier(fn: () => Promise<void>): void { this.wal.setBarrier(fn); }
 
   /** Registers in-memory state that transactions snapshot and restore (FINAL Codex 2). */
   onTransaction<S>(hook: TxHook<S>): void { this.hooks.push(hook as TxHook); }
@@ -341,14 +355,13 @@ export class Store {
    * inside it run only once the OUTERMOST transaction committed, in order; a level that throws
    * discards what it queued (its savepoint rolled back) and restores every registered in-memory
    * snapshot, so nothing rolled back ever escapes or lingers (INTEGRATIONS-FIX-2 #1, FINAL Codex 2).
-   * `durable` (a transaction that will emit this node's own events, e.g. a connector's ledger write)
-   * commits with synchronous=FULL; it is decided at the outermost level.
+   * `durable` is accepted for callers that mark a ledger write. It no longer flips synchronous=FULL
+   * on this thread; own events are barrier-fsynced after the commit, before peers are told.
    */
   transaction<T>(fn: () => T, opts: { durable?: boolean } = {}): T {
+    void opts.durable;
     const mark = this.deferred.length;
     const snaps = this.hooks.map((h) => h.snapshot());
-    const outermost = this.txDepth === 0;
-    if (outermost && opts.durable) this.setSync("FULL");
     this.txDepth++;
     let out: T;
     try {
@@ -361,7 +374,6 @@ export class Store {
       throw err;
     } finally {
       this.txDepth--;
-      if (outermost) this.setSync("NORMAL");
     }
     if (this.txDepth === 0) this.flushDeferred();
     return out;
@@ -485,6 +497,7 @@ export class Store {
   close(): void {
     if (this.claimIndexTimer) clearTimeout(this.claimIndexTimer);
     this.claimIndexTimer = null;
+    this.wal.close();
     try { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* best effort on shutdown */ }
     this.db.close(false);
   }
@@ -551,13 +564,14 @@ export class Store {
     try { return JSON.parse(row.json) as Event; } catch { return null; }
   }
   countEvents(): number {
-    return this.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM events").get()?.n ?? 0;
+    if (this.eventCountCache === null) {
+      this.eventCountCache = this.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM events").get()?.n ?? 0;
+    }
+    return this.eventCountCache;
   }
 
-  /** Inserts a full event (status ok or rejected) and advances vv. This node's own rows commit durably (FULL). */
+  /** Inserts a full event (status ok or rejected) and advances vv. Own rows are barrier-fsynced before peers are told. */
   insertEvent(ev: Event, status: "ok" | "rejected", reason: string | null, fin = false): void {
-    const durable = ev.origin === this.selfId && this.txDepth === 0;
-    if (durable) this.setSync("FULL");
     try {
       this.db.transaction(() => {
         this.insertFull(ev, status, reason, fin);
@@ -566,9 +580,11 @@ export class Store {
       })();
     } catch (err) {
       this.vvCache = null;
+      this.eventCountCache = null;
+      this._seatsGen++;
+      this._asksGen++;
+      this.asksCache = null;
       throw err;
-    } finally {
-      if (durable) this.setSync("NORMAL");
     }
   }
 
@@ -600,8 +616,11 @@ export class Store {
           VALUES (?,?,?,?,1,?,?,?,?)`).run(stub.id, stub.origin, stub.seq, stub.channel ?? null, status, reason, JSON.stringify(stub), Date.now());
         this.advanceVv(stub.origin, stub.seq);
       })();
+      if (this.eventCountCache !== null) this.eventCountCache++;
+      if (stub.channel?.startsWith("seats-")) this._seatsGen++;
     } catch (err) {
       this.vvCache = null;
+      this.eventCountCache = null;
       throw err;
     }
   }
@@ -609,22 +628,30 @@ export class Store {
   /** Replaces a stored stub with the real event (a member later receives the full copy). */
   upgradeStub(ev: Event, status: "ok" | "rejected" = "ok", reason: string | null = null, fin = false): void {
     this.db.transaction(() => {
-      this.db.query("DELETE FROM events WHERE id = ? AND redacted = 1").run(ev.id);
+      const removed = this.db.query("DELETE FROM events WHERE id = ? AND redacted = 1").run(ev.id).changes;
       if (status === "ok") this.db.query("DELETE FROM stub_fill WHERE id = ?").run(ev.id);
       this.insertFull(ev, status, reason, fin);
+      if (this.eventCountCache !== null) this.eventCountCache -= removed;
     })();
   }
 
   private insertFull(ev: Event, status: "ok" | "rejected", reason: string | null, fin: boolean): void {
     const claim = ev.kind === "msg.post" && ev.channel === "talkie-schedules"
       ? indexedClaim((ev.body as { text?: unknown }).text) : null;
+    const thread = threadOf(ev);
     this.db.query(`INSERT INTO events(id, origin, seq, ts, kind, channel, thread, author_handle, author_agent, body, sig,
       redacted, status, reason, json, received_at, bop, fin, claim_schedule, claim_at, claim_term, claim_after)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?)`).run(
-      ev.id, ev.origin, ev.seq, ev.ts, ev.kind, ev.channel ?? null, threadOf(ev), ev.author.handle,
+      ev.id, ev.origin, ev.seq, ev.ts, ev.kind, ev.channel ?? null, thread, ev.author.handle,
       ev.author.agent ?? null, JSON.stringify(ev.body), ev.sig, status, reason, JSON.stringify(ev), Date.now(),
       isBoardOp(ev) ? 1 : 0, fin ? 1 : 0, claim?.schedule ?? null, claim?.at ?? null,
       claim?.term ?? null, claim?.after ?? null);
+    if (this.eventCountCache !== null) this.eventCountCache++;
+    if (ev.channel?.startsWith("seats-")) this._seatsGen++;
+    if (ev.kind === "ask" || ev.kind === "answer" || thread !== null) {
+      this._asksGen++;
+      this.asksCache = null;
+    }
   }
 
   /** A junk stub whose full copy is now valid in a channel this node can't see: an ordinary stub again. */
@@ -713,8 +740,15 @@ export class Store {
    * build stored them). Our own hidden rows reduced by the hidden cap (junk, `hidden_cap`) stay.
    */
   deleteSelfStubs(origin: string): number {
-    return this.db.query(
+    const removed = this.db.query(
       "DELETE FROM events WHERE origin = ? AND redacted = 1 AND NOT (status = 'junk' AND reason IN ('hidden_cap', 'hidden_board_cap'))").run(origin).changes;
+    if (removed > 0) {
+      this.eventCountCache = null;
+      this._seatsGen++;
+      this._asksGen++;
+      this.asksCache = null;
+    }
+    return removed;
   }
   /** Hidden non-roster rows of an origin (the hidden cap's count; roster rows have their own cap). */
   hiddenCount(origin: string): number {
@@ -759,7 +793,12 @@ export class Store {
   }
 
   setStatus(id: string, status: "ok" | "rejected", reason: string | null): void {
-    this.db.query("UPDATE events SET status = ?, reason = ? WHERE id = ? AND redacted = 0").run(status, reason, id);
+    const changed = this.db.query("UPDATE events SET status = ?, reason = ? WHERE id = ? AND redacted = 0").run(status, reason, id).changes;
+    if (changed > 0) {
+      this._seatsGen++;
+      this._asksGen++;
+      this.asksCache = null;
+    }
   }
 
   /** One page (by rowid) of full non-roster rows, accepted or hidden, that a re-validation job covers. */
@@ -944,6 +983,17 @@ export class Store {
       if (group) group.push(row); else grouped.set(row.thread!, [row]);
     }
     return grouped;
+  }
+
+  /** Cached ask page + replies invalidated whenever an ask, answer, reply, or status change lands. */
+  asksWithReplies(): { rows: (EventRow & { received_at: number })[]; replies: Map<string, EventRow[]> } {
+    if (this.asksCache && this.asksCache.gen === this._asksGen) {
+      return { rows: this.asksCache.rows, replies: this.asksCache.replies };
+    }
+    const rows = this.asks();
+    const replies = this.askReplies(rows.map((r) => r.id));
+    this.asksCache = { gen: this._asksGen, rows, replies };
+    return { rows, replies };
   }
 
   channelStats(): Map<string, { count: number; last_ts: number | null }> {

@@ -24,6 +24,7 @@
 // The owner logs each hand-out and each refusal (account id, node, handle, agent — never the token).
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { markApplies, markExcludes, readMarks } from "../accounts/leases.ts";
 import { z } from "zod";
 import { SETUP_TOKEN_RE } from "../accounts/vault/vault.ts";
 import { CLAUDE_ACCESS_MIN_LEFT_MS } from "../accounts/vault/claude-access.ts";
@@ -38,7 +39,7 @@ import type { Core } from "./core.ts";
 import { HttpError } from "./http.ts";
 import { nodeMember, type MemberRec, type NodeRec } from "./roster.ts";
 import { peerCapabilities } from "./peer-capabilities.ts";
-import { DEFAULT_LEASE_LIMIT, LEASE_LAUNCHER_CAP, nodeLeaseAvailable, ownPersonLeaseAvailable, takeNodeLease, takeOwnPersonLease, vaultLeaseBudget, type RosterLeaseState } from "./vault-lease-policy.ts";
+import { BASE_LEASE_BUCKET, DEFAULT_LEASE_LIMIT, LEASE_LAUNCHER_CAP, nodeLeaseAvailable, takeNodeLease, type RosterLeaseState } from "./vault-lease-policy.ts";
 
 export const LEASE_WINDOW_MS = 60_000;
 export const LEASES_PER_NODE_PER_HOUR = DEFAULT_LEASE_LIMIT;
@@ -213,6 +214,19 @@ function eligibleEntry(core: Core, d: VaultPeerDeps, caller: MemberRec, account:
   if (entry?.provider === "kimi") deny("not_allowed", "Kimi rotates its token about every 15 minutes; its vault login cannot be leased to another machine", 409);
   if (!entry || (entry.provider !== "claude" && !(entry.provider === "codex" && d.vault?.codexAccess))) deny("not_found", "no such account in this machine's vault", 404);
   const e = entry as VaultEntry;
+  if (core.accounts?.accounts.some((a) => a.id === e.id && a.vault_needs_import)) {
+    deny("superseded", "a newer login for this account is on this machine; run walkie accounts import to replace the vault copy", 409);
+  }
+  // Read marks at hand-out time, even before the next snapshot publishes. A snapshot can lag an import:
+  // only a refusal explicitly bound to this vault generation may exclude the current credential.
+  const mark = readMarks(core.paths.home, now)[e.id];
+  // vaultOf publishes no gen for a vault row from before generations (gen ""): its own snapshot row names it by
+  // carrying vault metadata without one (walk201 r3).
+  const refused = core.accounts?.accounts.some((a) => a.id === e.id && a.provider === e.provider
+    && a.vault !== undefined && (a.vault.gen ?? "") === e.gen && a.usage?.state === "relogin");
+  if (refused || (markApplies(mark, e.gen) && mark.state === "relogin" && markExcludes(mark, null))) {
+    deny("relogin", "this credential needs a new sign-in on its home machine before it can be lent", 409);
+  }
   if (e.provider === "claude" && e.expires_at !== null && e.expires_at < now + CLAUDE_ACCESS_MIN_LEFT_MS) {
     deny("expired", "the owner's Claude setup-token has expired or has too little time left", 409);
   }
@@ -238,11 +252,6 @@ function rosterLeaseState(core: Core): (id: string) => RosterLeaseState {
   };
 }
 
-/** `vaultLeaseBudget`'s owner-launched key draws on its own slot; at the default limit both share the base slot. */
-function budgetKind(key: string): "base" | "owner" {
-  return key.endsWith(":owner-launched") ? "owner" : "base";
-}
-
 /** Owner-side readiness check: same policy and account health as a hand-out, without issuing one. */
 export async function probeLease(core: Core, d: VaultPeerDeps, callerNode: string, caller: MemberRec, raw: unknown, now = Date.now()): Promise<z.infer<typeof PeerProbeRes>> {
   const deadline = performance.now() + PROBE_DEADLINE_MS;
@@ -264,14 +273,13 @@ function probeLeaseUnchecked(core: Core, d: VaultPeerDeps, callerNode: string, c
   if (!parsed.success) throw new HttpError(400, "invalid", "bad lease probe");
   const roster = rosterLeaseState(core);
   if (!takeNodeLease(core, callerNode, { capacity: 60, perSecond: 60 / 3600 }, "probe", now, roster)) throw new HttpError(429, "rate_limited", "too many lease probes");
-  // A probe carries no launcher (so older holders keep parsing it): on the owner's own machines the next seat may be
-  // owner-launched or not, so it is ready only when both the base and the owner-launched bucket have room.
+  // The holder's own machines have no hand-out rate (WALK-206); only a revoked or removed machine is refused here.
   const ownPerson = core.me()?.login === caller.login;
-  const base = vaultLeaseBudget(core.paths.config, callerNode, false);
-  const ownerLaunched = ownPerson ? vaultLeaseBudget(core.paths.config, callerNode, true) : base;
-  if (!nodeLeaseAvailable(core, callerNode, base.spec, budgetKind(base.key), now, roster)
-    || !nodeLeaseAvailable(core, callerNode, ownerLaunched.spec, budgetKind(ownerLaunched.key), now, roster)
-    || (ownPerson && !ownPersonLeaseAvailable(core, now))) deny("handout_rate_limited", "lease unavailable", 503);
+  if (ownPerson) {
+    if (roster(callerNode) === "gone") deny("handout_rate_limited", "lease unavailable", 503);
+  } else {
+    if (!nodeLeaseAvailable(core, callerNode, BASE_LEASE_BUCKET, "base", now, roster)) deny("handout_rate_limited", "lease unavailable", 503);
+  }
   const req = parsed.data as PeerProbeReq;
   const { entry } = eligibleEntry(core, d, caller, req.account, now, deny);
   if (entry.provider !== req.provider) deny("not_found", "the selected account is for a different provider", 404);
@@ -308,19 +316,18 @@ export async function grantLease(core: Core, d: VaultPeerDeps, callerNode: strin
   if (!p.success) deny("invalid", "bad lease request", 400);
   const req = p.data as PeerLeaseReq;
   const ownPerson = core.me()?.login === caller.login;
-  // Every hand-out to this person's machines counts toward the per-holder ceiling; a refusal by it spends no per-node one.
-  const ceiling = () => deny("rate_limited", "too many hand-outs to this person's machines; try later", 429);
-  if (ownPerson && !ownPersonLeaseAvailable(core, now)) ceiling();
-  const ownerLaunched = ownPerson && req.launcher === caller.handle;
-  const budget = vaultLeaseBudget(core.paths.config, callerNode, ownerLaunched);
-  const kind = budgetKind(budget.key);
-  // Owner-launched hand-outs that still share the base (the limit is 10) are remembered. The first time the
-  // separate bucket is created, it starts at the new limit minus those, not at a fresh full bucket.
-  if (!takeNodeLease(core, callerNode, budget.spec, kind, now, rosterLeaseState(core), ownerLaunched && kind === "base")) deny("rate_limited", "too many hand-outs from this machine; try later", 429);
+  // No hand-out rate on the holder's own machines (Alex 2026-10-20 and 2026-11-01; WALK-206). The local socket already
+  // trusts the owner's OS user, so a rate here protected nothing. A seat a teammate launched keeps the base budget, and
+  // a revoked or removed machine is refused either way.
+  const teammateSeat = !!req.launcher && req.launcher !== caller.handle;
+  if (ownPerson && !teammateSeat) {
+    if (rosterLeaseState(core)(callerNode) === "gone") deny("rate_limited", "too many hand-outs from this machine; try later", 429);
+  } else {
+    if (!takeNodeLease(core, callerNode, BASE_LEASE_BUCKET, "base", now, rosterLeaseState(core))) deny("rate_limited", "too many hand-outs from this machine; try later", 429);
+  }
   if (Math.abs(now - req.ts) > LEASE_WINDOW_MS) deny("stale", "lease request is too old or from the future (check the clocks)");
   if (!d.nonces.take(req.nonce, now)) deny("replay", "lease request already seen");
   const { entry: e, policy: pol } = eligibleEntry(core, d, caller, req.account, now, deny);
-  if (ownPerson && !takeOwnPersonLease(core, now)) ceiling();
   let secret: string;
   let expiresAt: number | null = null;
   if (e.provider === "codex") {

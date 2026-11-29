@@ -121,6 +121,13 @@ function turn(text) {
     hook("StopFailure");
     return;
   }
+  if (text.trim() === "refused-plain") {
+    // An unnamed 401: neither `error` nor the content names authentication_failed (a strike, not a named refusal).
+    write({ type: "assistant", isApiErrorMessage: true, error: "api_error", apiErrorStatus: 401, message: { role: "assistant", content: [{ type: "text", text: "API Error: 401 upstream refused the request" }] } });
+    process.stdout.write(`[fake-claude ${fp}] 401 (unnamed)\n`);
+    log({ turn: text, fp });
+    return;
+  }
   if (text.trim() === "refused") {
     write({ type: "assistant", isApiErrorMessage: true, error: "authentication_failed", apiErrorStatus: 401, message: { role: "assistant", content: [{ type: "text", text: "Invalid bearer token" }] } });
     process.stdout.write(`[fake-claude ${fp}] token refused\n`);

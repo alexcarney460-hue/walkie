@@ -2,6 +2,7 @@
 // and the earliest reset when nothing is usable.
 import { describe, expect, test } from "bun:test";
 import { roomOf, select, type Candidate } from "../../src/accounts/select.ts";
+import { selectForCommand } from "../../src/cli/commands/vault.ts";
 import type { AccountUsage, AccountWindow } from "../../src/protocol/accounts.ts";
 
 const NOW = 1_790_000_000_000;
@@ -25,6 +26,19 @@ describe("room", () => {
     expect(roomOf(u, "opus", NOW)).toBe(10);
     expect(roomOf(usage([w("session", 99, -1000), w("weekly", 20)]), null, NOW)).toBe(80);
   });
+});
+
+test("command selection preserves shared-account rules and refuses ambiguous identities", () => {
+  const own = cand("a", usage([w("session", 10)]));
+  const shared = cand("b", usage([w("session", 10)]), { own: false, owner: "kira", source: "peer" });
+  const opts = { provider: "claude" as const, now: NOW };
+  expect(selectForCommand([own, shared], opts, shared.id).pick).toBeNull();
+  expect(selectForCommand([own, shared], opts, shared.id, own.id).pick).toBeNull();
+  const exhausted = { ...own, usage: usage([w("session", 100)], "exhausted", NOW + H) };
+  expect(selectForCommand([exhausted, shared], opts, shared.id).pick?.id).toBe(shared.id);
+  const collision = { ...shared, id: own.id };
+  expect(selectForCommand([own, collision], opts, own.id).pick).toBeNull();
+  expect(selectForCommand([own, collision], opts, undefined, own.id).pick).toBeNull();
 });
 
 describe("select", () => {

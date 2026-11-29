@@ -5,6 +5,7 @@ import { STALE_MS, UNKNOWN_MS, usageUntil } from "../protocol/accounts-format.ts
 import type { MachineStats } from "../protocol/machine-stats.ts";
 import { clockFromReading, mergeClock, shiftClock, validClock } from "../accounts/clock.ts";
 import { MAX_LEASES_PER_NODE, PROVIDERS, type AccountLeaseView, type AccountUsage, type AccountView, type ResetClock as ResetClockT } from "../protocol/accounts.ts";
+import { credentialAuthority, credentialOrder } from "../protocol/fleet.ts";
 import { countByNode, IDLE_ARCHIVE_MS, matchesSearch } from "../protocol/agent-roster.ts";
 import { agentStatus } from "./agent-table.ts";
 import { effectiveState, observedAt, STALE_STATUS_MS } from "./agent-state.ts";
@@ -243,16 +244,22 @@ export function accountsView(core: Core, sync: SyncManager, now = Date.now()): A
     const self = n.node_id === core.nodeId;
     const s = self ? undefined : sync.peerState(n.node_id);
     const snap = self ? core.accounts : s?.accounts;
-    if (!snap) continue;
+    const googleSnap = self ? undefined : s?.googleAccounts;
+    const allAccounts = [...(snap?.accounts ?? []), ...(googleSnap?.accounts ?? [])];
+    if (!snap && !googleSnap) continue;
     const skew = self ? 0 : s?.skewMs ?? 0;
     const online = sync.isOnline(n.node_id, now);
-    for (const a of snap.accounts) {
+    for (const a of allAccounts) {
       const usage = a.usage ? shiftUsage(a.usage, skew, now) : null;
       // RESET-CLOCK-1: the machine's remembered reset times; a pre-RESET-CLOCK peer sends none, so its reading's own.
       const clock = shiftClock(a.clock !== undefined ? validClock(a.clock) : clockFromReading(a.usage), skew, now, FUTURE_SKEW_MS);
       const machine = {
         node_id: n.node_id, hostname: n.hostname, handle: member.handle, online, self, agents: online ? [...a.agents] : [], usage,
-        ...(a.vault ? { vault: a.vault } : {}), ...(a.fingerprint ? { fingerprint: a.fingerprint } : {}), ...(clock.length ? { clock } : {}),
+        ...(!online && s?.lastSeen ? { offline_since: s.lastSeen } : {}),
+        ...(a.vault ? { vault: { ...a.vault, ...(a.vault.credential_at !== undefined ? { credential_at: Math.max(0, a.vault.credential_at - skew) } : {}) } } : {}),
+        ...(a.vault_needs_import ? { vault_needs_import: true } : {}),
+        ...(a.fingerprint ? { fingerprint: a.fingerprint } : {}), ...(clock.length ? { clock } : {}),
+        ...(a.compute ? { compute: a.compute } : {}),
       };
       const lastSeen = Math.max(0, Math.min(now, a.last_seen - skew));
       const key = `${member.handle}:${a.id}`;
@@ -260,28 +267,37 @@ export function accountsView(core: Core, sync: SyncManager, now = Date.now()): A
       if (!prev) {
         byKey.set(key, {
           key, id: a.id, provider: a.provider, label: a.label, plan: a.plan, owners: [member.handle], claimed_by: [], machines: [machine],
-          usage, usage_host: usage ? n.hostname : null, last_seen: lastSeen, vault: a.vault ?? null, leases: [],
+          usage, usage_host: usage ? n.hostname : null, usage_node_id: usage ? n.node_id : null, last_seen: lastSeen, vault: a.vault ?? null, leases: [],
           ...(clock.length ? { clock } : {}),
+          ...(a.compute ? { compute: a.compute } : {}),
         });
         continue;
       }
-      const newer = fresher(usage, prev.usage, now);
+      const selected = prev.machines.find((m) => m.node_id === prev.usage_node_id);
+      const previousGeneration = selected?.vault?.gen ?? selected?.fingerprint;
+      const currentGeneration = machine.vault?.gen ?? machine.fingerprint;
+      const order = credentialOrder(machine, selected);
+      const changed = previousGeneration !== currentGeneration;
+      const newer = order !== 0 ? order > 0 : changed ? (!!currentGeneration && !previousGeneration) || (machine.self && !selected?.self) : fresher(usage, prev.usage, now);
       byKey.set(key, {
         ...prev,
+        label: / account(?: · pooled)?$/.test(prev.label) && a.label.includes("@") ? a.label : prev.label,
         plan: prev.plan ?? a.plan,
         machines: [...prev.machines, machine],
         usage: newer ? usage : prev.usage,
         usage_host: newer ? n.hostname : prev.usage_host,
+        usage_node_id: newer ? n.node_id : prev.usage_node_id,
         last_seen: Math.max(prev.last_seen, lastSeen),
-        vault: prev.vault ?? a.vault ?? null,
-        ...mergedClock(prev.clock ?? [], clock, now),
+        vault: order !== 0 || changed ? (newer ? a.vault ?? null : prev.vault ?? null) : prev.vault ?? a.vault ?? null,
+        ...(order !== 0 || changed ? { clock: newer ? clock : prev.clock ?? [] } : mergedClock(prev.clock ?? [], clock, now)),
+        ...(newer && a.compute ? { compute: a.compute } : prev.compute ? { compute: prev.compute } : a.compute ? { compute: a.compute } : {}),
       });
     }
     // ACCOUNTS-2: wrapped sessions on this machine (while it is online), under the account owner's entry. Verified
     // (round 2, Codex 7): a lease from the owner's own machine, or one naming a live grant this (owner) daemon issued for
     // that account to that machine — each grant backs one lease.
     if (!online) continue;
-    for (const l of snap.leases ?? []) {
+    for (const l of snap?.leases ?? []) {
       const owner = l.owner ?? member.handle;
       const granted = owner === core.myHandle?.() && !!l.grant && !usedGrants.has(l.grant) && core.vaultGrants?.valid(l.grant, l.account, n.node_id, now) === true;
       if (granted) usedGrants.add(l.grant as string);
@@ -307,7 +323,11 @@ export function accountsView(core: Core, sync: SyncManager, now = Date.now()): A
   for (const v of byKey.values()) holders.set(v.id, [...(holders.get(v.id) ?? []), ...v.owners]);
   const order = (p: string) => PROVIDERS.indexOf(p as (typeof PROVIDERS)[number]);
   return [...byKey.values()]
-    .map((v) => ({ ...v, claimed_by: (holders.get(v.id) ?? []).filter((h) => !v.owners.includes(h)).sort() }))
+    .map((v) => {
+      const authority = credentialAuthority(v.machines);
+      return { ...v, claimed_by: (holders.get(v.id) ?? []).filter((h) => !v.owners.includes(h)).sort(),
+        ...(authority === "ambiguous" ? { usage: null, usage_host: null, usage_node_id: null, clock: [], vault: null } : {}) };
+    })
     .sort((a, b) => order(a.provider) - order(b.provider) || a.label.localeCompare(b.label) || a.id.localeCompare(b.id) || a.key.localeCompare(b.key));
 }
 

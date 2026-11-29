@@ -769,8 +769,7 @@ route("GET", "/v1/asks", (c) => {
   const maxBytes = intParam(c, "max_bytes", 64 * 1024 * 1024);
   const asks: unknown[] = [];
   let size = 0;
-  const rows = c.core.store.asks();
-  const replies = c.core.store.askReplies(rows.map((row) => row.id));
+  const { rows, replies } = c.core.store.asksWithReplies();
   for (const row of rows) {
     const v0 = askView(c.core, row, replies.get(row.id) ?? [], row.received_at);
     if (!c.core.visible(v0.ask) || (state && v0.state !== state)) continue;
@@ -918,7 +917,8 @@ function ownerAddr(c: RouteCtx, node: NodeRec): PeerAddr {
 
 // ACCOUNTS-2 phase 3: a setup-token handed out by another machine's vault, for one wrapped launch. Unix socket only
 // (the caller proved it is this OS user); the token is returned, never stored (vault-lease.ts).
-const LOCAL_LEASE_BUCKET = { capacity: 20, perSecond: 20 / 3600 };
+// A guard against a runaway local loop, not a limit on how many agents a machine runs (WALK-206).
+const LOCAL_LEASE_BUCKET = { capacity: 3600, perSecond: 1 };
 route("POST", "/v1/vault/lease", async (c) => {
   if (c.listener !== "unix") throw new HttpError(403, "forbidden", "this route is only served on the unix socket");
   requireTeam(c);

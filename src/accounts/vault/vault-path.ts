@@ -38,8 +38,10 @@ export function checkVaultDirectories(walkieHome: string, through: string, optio
   return true;
 }
 
+export type VaultHomeProvider = "kimi" | "codex" | "google";
+
 /** An account home must be a direct child of its provider root, and resolve inside that root. */
-export function checkVaultHome(walkieHome: string, provider: "kimi" | "codex", home: string, options: { missingOk?: boolean } = {}): boolean {
+export function checkVaultHome(walkieHome: string, provider: VaultHomeProvider, home: string, options: { missingOk?: boolean } = {}): boolean {
   const root = resolve(walkieHome, "vault", provider);
   const child = relative(root, resolve(home));
   if (!child || child === ".." || child.startsWith(`..${sep}`) || child.includes(sep)) {
@@ -56,7 +58,7 @@ export function checkVaultHome(walkieHome: string, provider: "kimi" | "codex", h
 }
 
 /** A provider may loosen its pending home during login. Sqwakie owns this home and repairs it once. */
-export function secureVaultHomeAfterLogin(walkieHome: string, provider: "kimi" | "codex", home: string): void {
+export function secureVaultHomeAfterLogin(walkieHome: string, provider: VaultHomeProvider, home: string): void {
   checkVaultHome(walkieHome, provider, home);
   const fd = openSync(home, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
@@ -72,7 +74,7 @@ export function secureVaultHomeAfterLogin(walkieHome: string, provider: "kimi" |
 }
 
 /** Reads never repair a home; they give the caller a reason to refuse it. */
-export function verifyPrivateVaultHome(walkieHome: string, provider: "kimi" | "codex", home: string): void {
+export function verifyPrivateVaultHome(walkieHome: string, provider: VaultHomeProvider, home: string): void {
   checkVaultHome(walkieHome, provider, home);
   const stat = lstatSync(home);
   if (stat.uid !== process.getuid?.()) throw new Error(`${provider} vault home owner is unsafe; fix the owner to the current user`);
@@ -80,7 +82,7 @@ export function verifyPrivateVaultHome(walkieHome: string, provider: "kimi" | "c
 }
 
 /** A failed add owns this newly created home; discard even extra files the provider wrote during login. */
-export function discardFailedVaultHome(walkieHome: string, provider: "kimi" | "codex", home: string): void {
+export function discardFailedVaultHome(walkieHome: string, provider: VaultHomeProvider, home: string): void {
   const root = resolve(walkieHome, "vault", provider);
   if (resolve(dirname(home)) !== root || !/^(?:pending-[0-9a-f]{12}|[0-9a-f]{24})$/.test(basename(home))) {
     throw new Error("invalid failed-login vault home");
@@ -95,10 +97,15 @@ export function discardFailedVaultHome(walkieHome: string, provider: "kimi" | "c
 }
 
 /** Read one vault-owned credential through a no-follow descriptor after checking its home and inode. */
-export function readVaultCredential(walkieHome: string, provider: "kimi" | "codex", home: string, name: string, maxBytes = 64 * 1024, refusal: (reason: string) => void = () => undefined): string | null {
+export function readVaultCredential(walkieHome: string, provider: VaultHomeProvider, home: string, name: string, maxBytes = 64 * 1024, refusal: (reason: string) => void = () => undefined): string | null {
   let fd: number | null = null;
   try {
-    if (provider === "codex" ? name !== "auth.json" : !/^credentials\/kimi-code(?:-env-[0-9a-fA-F]{16})?\.json$/.test(name)) {
+    const allowedName = provider === "codex"
+      ? name === "auth.json"
+      : provider === "google"
+        ? name === "token.json" || name === "meta.json"
+        : /^credentials\/kimi-code(?:-env-[0-9a-fA-F]{16})?\.json$/.test(name);
+    if (!allowedName) {
       throw new Error("invalid vault credential name");
     }
     verifyPrivateVaultHome(walkieHome, provider, home);
@@ -134,7 +141,7 @@ export function vaultCodexHomePath(walkieHome: string, home: string): string | n
 }
 
 /** Recognize a provider vault home selected through a CLI path, including an alias into that home. */
-export function inferredVaultHome(provider: "kimi" | "codex", home: string): { walkieHome: string; home: string } | null {
+export function inferredVaultHome(provider: VaultHomeProvider, home: string): { walkieHome: string; home: string } | null {
   const selected = resolve(home);
   const candidates = [selected];
   try { candidates.push(realpathSync(selected)); } catch { /* a missing home cannot supply a credential */ }

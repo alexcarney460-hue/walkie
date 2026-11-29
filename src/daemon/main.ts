@@ -106,6 +106,9 @@ import { startWatchdog, stopWatchdog, trackOp, type LoopWatchdog } from "./watch
 import "./compute/routes.ts"; // registers /v1/compute (RENT-2 rental compute)
 import { registerCompute } from "./compute/routes.ts";
 import { ComputeService, type ComputeOptions } from "./compute/service.ts";
+import "./compute/google-routes.ts"; // registers /v1/compute/google (Google account bundled Colab compute)
+import { registerGoogleCompute } from "./compute/google-routes.ts";
+import { GoogleComputeService, type GoogleComputeOptions } from "./compute/google-service.ts";
 import { authorityLevelAt } from "./compute/authority-sync.ts";
 import { ComputeSite, computeBaseFromEnv } from "./compute/site.ts";
 import { RENTAL_COMPUTE_AVAILABLE_IN_THIS_VERSION } from "../protocol/compute-release.ts";
@@ -172,6 +175,8 @@ export interface DaemonOptions {
   machineStats?: SamplerOptions | false;
   /** Provider accounts (config `accounts`, default on); false disables it, tests inject files, fetch and clock. */
   accounts?: AccountsOptions | false;
+  /** Google account bundled compute manager (Colab CCUs/VMs); false disables it, tests inject fetch/home/clock. */
+  googleCompute?: GoogleComputeOptions | false;
   /** Sqwakie Direct endpoint options (tests: preset "minimal", a loopback bind and a shared address book). */
   direct?: DirectOptions;
   /** WALKIE-POOL-2 split runs (tests: the runtime directory, extra llama.cpp arguments, the stage lease). */
@@ -580,6 +585,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
       },
       ...(opts.accounts || {}) })
     : null;
+  let teamPolicyTimer: ReturnType<typeof setInterval> | null = null;
   if (!accounts) {
     // An owner's machine with accounts off still tells the team its pool setting (an otherwise empty snapshot).
     const advertise = () => {
@@ -588,8 +594,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
       if (JSON.stringify(next?.team_policy ?? null) !== JSON.stringify(core.accounts?.team_policy ?? null)) { core.accounts = next; hub.accountsChanged(); }
     };
     advertise();
-    const t = setInterval(advertise, 30_000);
-    (t as { unref?: () => void }).unref?.();
+    teamPolicyTimer = setInterval(advertise, 30_000);
+    (teamPolicyTimer as { unref?: () => void }).unref?.();
   }
   accountsRef = accounts;
   if (accounts) {
@@ -599,6 +605,14 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
   }
   if (accounts && discovery) discovery.onScan = (found) => accounts.observe(found);
   accounts?.start();
+  // Google account bundled compute manager (Colab CCUs, GPU/TPU VMs, keep-alive, idle auto-stop).
+  const googleCompute = opts.googleCompute !== false
+    ? new GoogleComputeService(paths.home, log, vault, {
+      onAccountCompute: (id, comp) => accounts?.recordGoogleCompute(id, comp),
+      ...(opts.googleCompute || {}),
+    })
+    : null;
+  if (googleCompute) registerGoogleCompute(core, googleCompute);
   discovery?.start();
   // A Hermes card that shows a line for a profile off the activity allow list loses it, whether or not discovery runs (hermes-scrub.ts).
   const stopHermesScrub = startHermesActivityScrub(core, log, opts.hermesScrub);
@@ -660,6 +674,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
       if (watchdog) stopWatchdog(watchdog);
       clearInterval(planClock);
       clearInterval(announce);
+      if (teamPolicyTimer) clearInterval(teamPolicyTimer);
       await orchestrator.close();
       await closeBrowser(core);
       await channelsFor(core).close();
@@ -673,6 +688,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
       restricted.stop();
       renewer?.stop();
       compute?.stopPoller();
+      googleCompute?.stopLoop();
       discovery?.stop();
       stopHermesScrub();
       archive.stop();
@@ -698,7 +714,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
 /** `walkie daemon run`: foreground daemon with clean shutdown on SIGTERM/SIGINT. */
 export async function runForeground(opts: DaemonOptions = {}): Promise<void> {
   // ORCH-2: the real daemon starts Talkie on its own (the team's lead with a model login).
-  const d = await startDaemon({ logStderr: true, writePid: true, ...opts, orchestrator: { auto: true, ...opts.orchestrator } });
+  const d = await startDaemon({ logStderr: process.env.WALKIE_LOG_STDERR !== "0", writePid: true, ...opts, orchestrator: { auto: true, ...opts.orchestrator } });
   const shutdown = async (sig: string): Promise<void> => {
     d.log.info("signal", { sig });
     await d.stop();

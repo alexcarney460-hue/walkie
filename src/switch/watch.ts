@@ -16,6 +16,7 @@ import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, s
 import { join } from "node:path";
 import type { AccountUsage } from "../protocol/accounts.ts";
 import { parseCodexSessionTail } from "../accounts/adapters/codex.ts";
+import { namedAccountRefusal } from "../accounts/refusal.ts";
 import { toMs } from "../accounts/windows.ts";
 
 export interface Signals {
@@ -25,7 +26,7 @@ export interface Signals {
   /** A usage limit the session hit: when it lifts (null = unknown) and which window. */
   limit: { at: number; until: number | null; window: string; model?: string } | null;
   /** The provider refused the account's token. */
-  refused: { at: number } | null;
+  refused: { at: number; confirmed?: true } | null;
   /** The provider refused to continue a resumed conversation on this account (signed thinking / encrypted reasoning). */
   resumeFailed: { at: number } | null;
   /** Codex: the account's usage as the session last saw it. */
@@ -296,8 +297,10 @@ export class ClaudeWatcher implements Watcher {
       const hard = claudeQuotaLimit(e);
       if (hard) {
         this.s = { ...this.s, limit: { at, until: hard.until, window: hard.window, ...(hard.model ? { model: hard.model } : {}) } };
-      } else if (e.error === "authentication_failed" || e.apiErrorStatus === 401) {
-        this.s = { ...this.s, refused: { at } };
+      } else if (namedAccountRefusal("claude", String(e.error ?? "")) || namedAccountRefusal("claude", text) || e.apiErrorStatus === 401) {
+        // Round 6 (Codex): the named failure may sit only in the bounded message content, not in `error`.
+        const named = namedAccountRefusal("claude", String(e.error ?? "")) || namedAccountRefusal("claude", text);
+        this.s = { ...this.s, refused: { at, ...(named ? { confirmed: true } : {}) } };
       } else if (e.apiErrorStatus === 400 && SIGNATURE_RE.test(text)) {
         this.s = { ...this.s, resumeFailed: { at } };
       }
@@ -728,8 +731,8 @@ export class CodexWatcher implements Watcher {
       if (err?.codex_error_info === "usage_limit_exceeded") {
         const fromWindows = this.s.reading?.windows.filter((w) => w.used_pct >= 100).map((w) => w.resets_at).filter((t): t is number => t !== null) ?? [];
         this.s = { ...this.s, limit: { at, until: codexRetryAt(msg) ?? (fromWindows.length ? Math.max(...fromWindows) : null), window: "usage" } }; // "reached its usage limit"
-      } else if (err?.codex_error_info === "unauthorized") {
-        this.s = { ...this.s, refused: { at } };
+      } else if (err?.codex_error_info === "unauthorized" || err?.status === 401 || namedAccountRefusal("codex", msg)) {
+        this.s = { ...this.s, refused: { at, ...(namedAccountRefusal("codex", msg) ? { confirmed: true } : {}) } };
       } else if (err && RESUME_REFUSED_RE.test(msg)) {
         this.s = { ...this.s, resumeFailed: { at } };
       }

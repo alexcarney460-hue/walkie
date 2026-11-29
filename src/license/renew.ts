@@ -62,7 +62,9 @@ function ready(core: Core, log: Logger): Ready | RenewOutcome {
   const team = core.teamId as string;
   const tok = loadRenewToken(core.paths.home);
   if (!tok || tok.lic_id !== lic.payload.lic_id || tok.team !== team) {
-    log.warn("license_renew_no_token", { lic_id: lic.payload.lic_id });
+    if (!lic.payload.lic_id.startsWith("comp_")) {
+      log.warn("license_renew_no_token", { lic_id: lic.payload.lic_id });
+    }
     return "no_token";
   }
   return { core, lic, tok, team };

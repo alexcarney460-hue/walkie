@@ -137,17 +137,17 @@ test("revoked project access replaces its name and moves its agent to No project
   }
 });
 
-test("the strip counts only agents drawn under a member and node", () => {
+test("the strip counts agents drawn under Other as well as under a member and node", () => {
   go("#/mission");
   projectsStore.set({ ...projectsStore.get(), status: "ready", projects: [WALKIE] });
   const agents = [agent("drawn", { repo: "walkie" }), { ...agent("no-node", { repo: "walkie" }), node: "missing" }];
   const state: State = { ...initialState, phase: "ready", agents, nodes: [NODE],
     team: { id: "t", name: "team", members: [{ login: "maren", handle: "maren", role: "owner" }], nodes: [NODE], channels: [], authority: null, plan: undefined as never } };
   const html = renderToStaticMarkup(<StaticStore state={state}><MissionControl /></StaticStore>);
-  expect(html).toContain("Walkie (WALK): 1 agent");
-  expect(html).not.toContain("Walkie (WALK): 2 agents");
+  expect(html).toContain("Walkie (WALK): 2 agents");
   expect(html).toContain("drawn on mbp");
-  expect(html).not.toContain("no-node on mbp");
+  expect(html).toContain('id="other-agents-title">Other<');
+  expect(html).toContain("no-node on mbp");
 });
 
 test("last visible project removed leaves a No project count for drawn agents", async () => {

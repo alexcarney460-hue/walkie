@@ -121,7 +121,8 @@ if (import.meta.main) {
   if (!path) throw new Error('COMPUTE_WATCHDOG_TOKEN_FILE missing');
   const token = readFileSync(path, 'utf8').trim();
   const apply = process.argv.includes('--apply');
-  const secret = process.env.COMPUTE_WATCHDOG_HMAC_SECRET;
+  const secretFile = process.env.COMPUTE_WATCHDOG_HMAC_SECRET_FILE;
+  const secret = secretFile ? readFileSync(secretFile, 'utf8').trim() : process.env.COMPUTE_WATCHDOG_HMAC_SECRET;
   const origin = process.env.COMPUTE_SITE_ORIGIN;
   if (!secret || !origin) throw new Error('watchdog heartbeat configuration missing');
   const send = (req: Request) => fetch(new URL('/api/compute/watchdog-heartbeat', origin), { method: 'POST', headers: req.headers,
@@ -131,11 +132,11 @@ if (import.meta.main) {
   const invalid_tag_ids: number[] = [], failed_delete_ids: number[] = [];
   const deleted: { id: number; at: number }[] = [];
   const ids = await sweep(digitalOceanApi(token), Math.floor(Date.now() / 1000), apply, {
-    invalidTag: id => { invalid_tag_ids.push(id); console.error(JSON.stringify({ event: 'invalid_paid_tag', id })); },
-    deleteFailed: id => { failed_delete_ids.push(id); console.error(JSON.stringify({ event: 'watchdog_delete_failed', id })); },
+    invalidTag: id => { invalid_tag_ids.push(id); console.error(JSON.stringify({ ts: new Date().toISOString(), event: 'invalid_paid_tag', id })); },
+    deleteFailed: id => { failed_delete_ids.push(id); console.error(JSON.stringify({ ts: new Date().toISOString(), event: 'watchdog_delete_failed', id })); },
     deleted: (id, at) => { deleted.push({ id, at }); },
   });
   const ts = Math.max(Date.now(), lastReportTs + 1);
   await deliverWatchdogReport({ ts, failed_delete_ids, invalid_tag_ids, deleted }, pendingPath, secret, send);
-  console.log(JSON.stringify({ mode: apply ? 'apply' : 'dry-run', expired_ids: ids }));
+  console.log(JSON.stringify({ ts: new Date().toISOString(), mode: apply ? 'apply' : 'dry-run', expired_ids: ids }));
 }

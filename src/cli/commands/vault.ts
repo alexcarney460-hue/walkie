@@ -8,11 +8,16 @@ import { delimiter, join } from "node:path";
 import { z } from "zod";
 import { identifyCodex } from "../../accounts/adapters/codex.ts";
 import { kimiCredentialsPath } from "../../accounts/adapters/kimi.ts";
-import { activeLeases, releaseLease, writeLease, writeMark } from "../../accounts/leases.ts";
+import { credHasColabScope, localColabTokenPath, resolveGoogleAccessToken } from "../../accounts/adapters/google.ts";
+import { activeLeases, clearSessionReading, markKey, releaseLease, writeLease, writeMark } from "../../accounts/leases.ts";
 import { accountId, maskEmail } from "../../accounts/mask.ts";
-import { selectOwnFirst, type Candidate } from "../../accounts/select.ts";
-import { codexBaseHome, finalCodexHome, pendingCodexHome, removeCodexHome } from "../../accounts/vault/codex-home.ts";
+import { nextFreeOf, selectOwnFirst, type Candidate, type Ranked, type SelectOptions } from "../../accounts/select.ts";
+import { abandonPendingCodexHome, codexBaseHome, finalCodexHome, pendingCodexHome, removeCodexHome, replaceCodexHome } from "../../accounts/vault/codex-home.ts";
 import { finalKimiHome, kimiBaseHome, pendingKimiHome, removeKimiHome } from "../../accounts/vault/kimi-home.ts";
+import { finalGoogleHome, findColabOAuthClientConfig, pendingGoogleHome, removeGoogleHome, writeGoogleVaultFiles } from "../../accounts/vault/google-home.ts";
+import { buildColabOAuthUrl, exchangeColabOAuthCode, fetchColabCcuInfo, fetchGoogleUserInfo, type GoogleOAuthCredential } from "../../daemon/compute/google-client.ts";
+import { formatCcu } from "../../protocol/google-compute.ts";
+import { homedir } from "node:os";
 import { discardFailedVaultHome, secureVaultHomeAfterLogin } from "../../accounts/vault/vault-path.ts";
 import { POLICIES, Vault, walkieHomeDir, type Policy, type VaultEntry, type VaultProvider } from "../../accounts/vault/vault.ts";
 import { PLAN_RE } from "../../protocol/accounts.ts";
@@ -29,7 +34,7 @@ import { planCodexArgv, routingOverride } from "../../switch/codex-routing.ts";
 import { agentSignals, type ProcRow } from "../agent-detect.ts";
 import { agentAdminOn, auditLocal } from "../admin-gate.ts";
 import { AGENT_ADMIN_OFF } from "../../daemon/admin/gate.ts";
-import { importClaudeLogin, type ClaudeImport } from "../../accounts/vault/import.ts";
+import { codexFingerprint, importClaudeLogin, type ClaudeImport } from "../../accounts/vault/import.ts";
 import { importTracked, type RemoteFingerprint } from "../../accounts/vault/import.ts";
 import { readAccountsFile } from "../../accounts/store.ts";
 import { saveConfigField } from "../../daemon/config.ts";
@@ -44,7 +49,7 @@ function provider(s: string | undefined): "claude" | "codex" {
 }
 
 function addProvider(s: string | undefined): VaultProvider {
-  if (s === "kimi") return s;
+  if (s === "kimi" || s === "google") return s;
   return provider(s);
 }
 
@@ -198,16 +203,23 @@ async function addCodex(ctx: Ctx, vault: Vault, tty: Tty, walkieHome: string): P
     let credentialIssue: string | null = null;
     const ident = identifyCodex({ provider: "codex", dir: home, isDefault: false, vault: true }, (reason) => { credentialIssue = reason; });
     if (!ident) throw new UsageError(credentialIssue ?? "that login is not a ChatGPT plan login (an API-key login has no usage to switch on); nothing was added");
-    if (vault.get(ident.id)) throw new UsageError(`${ident.label} is already in the vault`);
-    if (!(await confirm(tty, `Add ${ident.label}${ident.plan ? ` (${ident.plan})` : ""} to the vault?`))) throw new UsageError("not added");
-    const final = finalCodexHome(home, walkieHome, ident.id);
-    currentHome = final;
-    const entry = vault.addCodex({ id: ident.id, label: ident.label, plan: ident.plan, home: final });
+    const existing = vault.get(ident.id);
+    if (existing && (existing.provider !== "codex" || !existing.home)) throw new UsageError("that account ID belongs to another vault credential");
+    if (existing?.home && codexFingerprint(existing.home, walkieHome) === codexFingerprint(home, walkieHome)) {
+      throw new UsageError(`${ident.label} already has this credential in the vault`);
+    }
+    if (!(await confirm(tty, `${existing ? "Replace the credential for" : "Add"} ${ident.label}${ident.plan ? ` (${ident.plan})` : ""}${existing ? " and clear its prior usage and holds" : " to the vault"}?`))) throw new UsageError("not added");
+    const entry = existing
+      ? replaceCodexHome(home, walkieHome, ident.id, (final) => vault.replaceCodex({ id: ident.id, expectedGen: existing.gen, label: ident.label, plan: ident.plan, home: final }))
+      : (() => { const final = finalCodexHome(home, walkieHome, ident.id); currentHome = final;
+        return vault.addCodex({ id: ident.id, label: ident.label, plan: ident.plan, home: final }); })();
+    currentHome = entry.home as string;
     done = true;
     return entry;
   } finally {
     if (!done) {
       try { discardFailedVaultHome(walkieHome, "codex", currentHome); } catch (err) { ctx.err(c.yellow(`left ${currentHome} in place: ${(err as Error).message}`)); }
+      finally { abandonPendingCodexHome(home, walkieHome); }
     }
   }
 }
@@ -264,21 +276,120 @@ export async function addKimi(ctx: Ctx, vault: Vault, tty: Tty, walkieHome: stri
   }
 }
 
+export async function addGoogle(
+  ctx: Ctx,
+  vault: Vault,
+  tty: Tty,
+  walkieHome: string,
+  fetchFn: typeof fetch = fetch,
+  home = process.env.HOME || homedir(),
+): Promise<VaultEntry> {
+  const plan = str(ctx.args, "plan");
+  if (plan && !PLAN_RE.test(plan)) throw new UsageError("invalid plan name (e.g. Free, Pro, Pro+, Ultra, AI Pro, AI Ultra)");
+  const forceLogin = bool(ctx.args, "login");
+  const tokenFile = str(ctx.args, "token-file");
+  const oauthConfigPath = str(ctx.args, "oauth-config");
+  const defaultTokenPath = localColabTokenPath(home);
+
+  let cred: GoogleOAuthCredential;
+  let sourcePath = tokenFile ?? defaultTokenPath;
+
+  if (forceLogin) {
+    if (tty === AGENT_TTY || remoteRunToken()) {
+      throw new UsageError("interactive Google OAuth login requires this machine's person at a terminal (use --token-file or import ~/.config/colab-cli/token.json instead)");
+    }
+    const client = findColabOAuthClientConfig(home, oauthConfigPath);
+    if (!client) {
+      throw new UsageError("no Google OAuth client config found (~/.colab-cli-oauth-config.json or google-colab-cli install). Pass --oauth-config <path> or install google-colab-cli first.");
+    }
+    const authUrl = buildColabOAuthUrl(client);
+    ctx.err("\nAuthorize this Google account for Sqwakie (tick ALL scopes including Colab) by visiting:\n");
+    ctx.err(`  ${authUrl}\n`);
+    ctx.err("After approving, Google will display an authorization code.");
+    const code = (await tty.ask("Authorization code: ")).trim();
+    if (!code) throw new UsageError("no authorization code entered; nothing was added");
+    cred = await exchangeColabOAuthCode(fetchFn, client, code);
+    sourcePath = "oauth-login";
+  } else {
+    const src = tokenFile ?? (existsSync(defaultTokenPath) ? defaultTokenPath : null);
+    if (!src) {
+      throw new UsageError("no local Google Colab token found (~/.config/colab-cli/token.json). Run `walkie accounts add google --login` to sign in a Google account, or pass --token-file <path>.");
+    }
+    const st = statSync(src);
+    if (!st.isFile() || st.size > 64 * 1024) throw new UsageError("Google token file is not a regular file or is too large");
+    try {
+      cred = JSON.parse(readFileSync(src, "utf8")) as GoogleOAuthCredential;
+    } catch {
+      throw new UsageError("Google token file is not valid JSON");
+    }
+    if (!cred.refresh_token && !cred.token && !cred.access_token) {
+      throw new UsageError("Google token file does not contain a token or refresh_token");
+    }
+  }
+
+  const now = Date.now();
+  const { accessToken } = await resolveGoogleAccessToken(fetchFn, cred, { path: sourcePath, now });
+  const user = await fetchGoogleUserInfo(fetchFn, accessToken);
+  const id = accountId("google", user.id);
+  const label = maskEmail(user.email) ?? "Google account";
+  if (vault.get(id)) throw new UsageError(`${label} is already in the vault`);
+
+  let ccuNote = "";
+  if (credHasColabScope(cred)) {
+    try {
+      const ccu = await fetchColabCcuInfo(fetchFn, accessToken);
+      ccuNote = ` · ${formatCcu(ccu.currentBalance)}${ccu.eligibleGpus.length ? ` (${ccu.eligibleGpus.join("/")})` : ""}`;
+    } catch { /* non-fatal during add */ }
+  }
+
+  if (!bool(ctx.args, "yes") && !(await confirm(tty, `Add Google ${label}${plan ? ` (${plan})` : ""}${ccuNote} to this machine's vault?`))) {
+    throw new UsageError("not added");
+  }
+
+  const pending = pendingGoogleHome(walkieHome);
+  let currentHome = pending;
+  let done = false;
+  try {
+    writeGoogleVaultFiles(walkieHome, pending, { ...cred, account: "" }, {
+      sub: user.id,
+      label,
+      plan: plan ?? null,
+      added_at: now,
+    });
+    const final = finalGoogleHome(pending, walkieHome, id);
+    currentHome = final;
+    const entry = vault.addGoogle({ id, label, plan: plan ?? null, home: final, now });
+    done = true;
+    return entry;
+  } finally {
+    if (!done) {
+      try { discardFailedVaultHome(walkieHome, "google", currentHome); } catch (err) { ctx.err(c.yellow(`left ${currentHome} in place: ${(err as Error).message}`)); }
+    }
+  }
+}
+
 async function add(ctx: Ctx, walkieHome: string): Promise<number> {
-  const prov = addProvider(need(ctx.args, 1, "provider (claude|codex|kimi)"));
-  const tty = prov === "kimi" ? person(ctx, "walkie accounts add kimi") : await admitted(ctx, "walkie accounts add");
+  const prov = addProvider(need(ctx.args, 1, "provider (claude|codex|kimi|google)"));
+  const tty = prov === "kimi" || (prov === "google" && bool(ctx.args, "login"))
+    ? person(ctx, `walkie accounts add ${prov}`)
+    : await admitted(ctx, "walkie accounts add");
   if (prov === "kimi" && tty === AGENT_TTY) throw new UsageError("Kimi login requires this machine's person at a terminal");
   const vault = Vault.open(walkieHome);
   try {
-    const e = prov === "claude" ? await addClaude(ctx, vault, tty, walkieHome) : prov === "codex" ? await addCodex(ctx, vault, tty, walkieHome) : await addKimi(ctx, vault, tty, walkieHome);
+    const e = prov === "claude" ? await addClaude(ctx, vault, tty, walkieHome)
+      : prov === "codex" ? await addCodex(ctx, vault, tty, walkieHome)
+      : prov === "google" ? await addGoogle(ctx, vault, tty, walkieHome)
+      : await addKimi(ctx, vault, tty, walkieHome);
     writeMark(walkieHome, e.id, null); // a new credential: what sessions learned about the old one no longer applies
+    clearSessionReading(walkieHome, e.id);
     const ks = e.provider === "claude" ? await vault.keyStore() : null;
     ctx.out(`${c.green("added")} ${PROVIDER[e.provider]} ${safeTerm(e.label)} ${c.dim(`(${e.id.slice(0, 8)}, policy ${e.policy}${ks ? `, key in ${ks.kind}` : ""})`)}`);
-    if (e.provider !== "kimi") ctx.out(c.dim("While the team's company account pool is on (walkie accounts pool), every member's machines can lease it; keep it out with: walkie accounts personal <account>"));
+    if (e.provider !== "kimi" && e.provider !== "google") ctx.out(c.dim("While the team's company account pool is on (walkie accounts pool), every member's machines can lease it; keep it out with: walkie accounts personal <account>"));
     if (ks?.warning) ctx.err(c.yellow(`note: ${ks.warning}`));
     if (e.provider === "codex") ctx.out(c.dim("Codex logins are protected like Codex protects them (a 0600 auth.json in the account's own 0700 directory, not encrypted by Sqwakie); Claude tokens are encrypted."));
     if (e.provider === "kimi") ctx.out(c.dim("Kimi's rotating credential stays in this machine's private vault home; same-machine seats can use it, but no other machine can lease it."));
-    if (e.provider !== "kimi" && !shimsFirst(walkieHome)) ctx.out(c.dim("Sessions switch when started with `walkie claude` / `walkie codex`, or everywhere after: walkie accounts shims install"));
+    if (e.provider === "google") ctx.out(c.dim("Google OAuth credentials stay in this machine's private vault home (0700/0600); manage bundled Colab GPUs & CCUs with: walkie compute google status"));
+    if (e.provider !== "kimi" && e.provider !== "google" && !shimsFirst(walkieHome)) ctx.out(c.dim("Sessions switch when started with `walkie claude` / `walkie codex`, or everywhere after: walkie accounts shims install"));
     return EXIT.ok;
   } finally {
     tty.close();
@@ -307,9 +418,13 @@ async function importAccounts(ctx: Ctx, walkieHome: string): Promise<number> {
         const trust = trustedRecipient(walkieHome, "codex", real, { cwd: process.cwd(), shimDir: join(walkieHome, "bin") });
         if (!trust.ok || !sameObjects(trust.ids)) throw new UsageError("the native codex CLI is not trusted for import");
       },
-      approve: async (label, prov) => bool(ctx.args, "yes") || await confirm(tty, `Import ${PROVIDER[prov]} ${safeTerm(label)} into this machine's vault?`),
+      approve: async (label, prov, replacing) => bool(ctx.args, "yes") || await confirm(tty,
+        `${replacing ? "Replace the existing credential for" : "Import"} ${PROVIDER[prov]} ${safeTerm(label)}${replacing ? " (this clears its prior usage and holds)" : " into this machine's vault"}?`),
     });
-    for (const e of result.imported) { writeMark(walkieHome, e.id, null); ctx.out(`imported ${PROVIDER[e.provider]} ${safeTerm(e.label)}`); }
+    // The importer itself clears each imported login's old marks inside its per-row handler (round 6) and reports a
+    // failure there as a warning, so nothing here can throw between one imported row's line and the next.
+    for (const e of result.imported) ctx.out(`imported ${PROVIDER[e.provider]} ${safeTerm(e.label)}`);
+    for (const w of result.warnings) ctx.err(`${safeTerm(w.label)}: ${w.reason}`);
     for (const s of result.skipped) if (s.reason === "copied session") ctx.err(`${safeTerm(s.label)}: copied Codex session refused; shared refresh tokens can die when the source signs in again`);
     ctx.out(`${result.imported.length} login${result.imported.length === 1 ? "" : "s"} imported`);
     return EXIT.ok;
@@ -328,7 +443,7 @@ async function autoImport(ctx: Ctx, walkieHome: string): Promise<number> {
   } finally { tty.close(); }
 }
 
-const PROVIDER: Record<VaultProvider, string> = { claude: "Claude", codex: "Codex", kimi: "Kimi" };
+const PROVIDER: Record<VaultProvider, string> = { claude: "Claude", codex: "Codex", kimi: "Kimi", google: "Google" };
 
 
 // ---- remove / policy / vault ------------------------------------------------------------------
@@ -343,7 +458,8 @@ async function remove(ctx: Ctx, walkieHome: string): Promise<number> {
     // The account home first: it refuses (and nothing is removed) when Codex wrote real entries there.
     const base = e.provider === "kimi" ? kimiBaseHome(walkieHome) : codexBaseHome(walkieHome);
     const moved = e.provider === "codex" && e.home ? removeCodexHome(e.home, walkieHome, { move: bool(ctx.args, "move"), baseHome: base }).moved
-      : e.provider === "kimi" && e.home ? removeKimiHome(e.home, walkieHome, { move: bool(ctx.args, "move"), baseHome: base }).moved : [];
+      : e.provider === "kimi" && e.home ? removeKimiHome(e.home, walkieHome, { move: bool(ctx.args, "move"), baseHome: base }).moved
+      : e.provider === "google" && e.home ? removeGoogleHome(e.home, walkieHome).moved : [];
     if (moved.length) ctx.out(c.dim(`moved ${moved.join(", ")} into ${base}`));
     vault.remove(e.id);
     writeMark(walkieHome, e.id, null);
@@ -424,11 +540,32 @@ async function unswitchedHere(): Promise<UnswitchedSession[]> {
 
 // ---- pick / exec -----------------------------------------------------------------------------
 
-async function pickFor(prov: "claude" | "codex", model: string | null, walkieHome: string) {
+export function selectForCommand(candidates: readonly Candidate[], options: SelectOptions, account?: string, exclude?: string) {
+  const excludedKeys = [...(options.exclude ?? []), ...(exclude ? candidates.filter((c) => c.id === exclude).map(markKey) : [])];
+  const selected = selectOwnFirst(candidates, { ...options, exclude: excludedKeys });
+  const matches = account ? candidates.filter((c) => c.id === account && c.provider === options.provider) : [];
+  const requested = account && matches.length === 1 ? selected.ranked.find((c) => c.id === account) ?? null : null;
+  const relevant = account ? selected.excluded.filter((e) => e.id === account) : selected.excluded;
+  const nextFree = nextFreeOf(relevant, options.now);
+  return account ? { ...selected, pick: requested, ranked: requested ? [requested] : [], excluded: relevant,
+    waitUntil: requested ? null : nextFree?.at ?? null, nextFree: requested ? null : nextFree } : selected;
+}
+
+async function pickFor(prov: "claude" | "codex", model: string | null, walkieHome: string, account?: string, exclude?: string) {
   const src = defaultSource(walkieHome);
   const now = Date.now();
-  const sel = selectOwnFirst(await src.gather(prov, now), { provider: prov, model, now, thresholdPct: thresholdPct(walkieHome) });
+  const candidates = await src.gather(prov, now);
+  const sel = selectForCommand(candidates, { provider: prov, model, now, thresholdPct: thresholdPct(walkieHome) }, account, exclude);
   return { src, sel };
+}
+
+function selectionFlags(ctx: Ctx): { account?: string; exclude?: string } {
+  const account = str(ctx.args, "account");
+  const exclude = str(ctx.args, "exclude");
+  for (const [name, value] of [["account", account], ["exclude", exclude]] as const) {
+    if (ctx.args.flags.has(name) && (!value || !/^[0-9a-f]{24}$/.test(value))) throw new UsageError(`--${name} needs a 24-hex account id`);
+  }
+  return { account, exclude };
 }
 
 export function thresholdPct(walkieHome: string, env: NodeJS.ProcessEnv = process.env): number {
@@ -442,20 +579,23 @@ export function thresholdPct(walkieHome: string, env: NodeJS.ProcessEnv = proces
   }
 }
 
-function pickJson(p: Candidate & { room: number | null }): Record<string, unknown> {
-  return { account: p.id, provider: p.provider, label: p.label, room_pct: p.room, source: p.source, owner: p.owner, leases: p.leases, pooled: p.pooled === true };
+function pickJson(p: Ranked, explicit: boolean): Record<string, unknown> {
+  return { account: p.id, provider: p.provider, label: p.label, room_pct: p.room, source: p.source, owner: p.owner, leases: p.leases, pooled: p.pooled === true,
+    selection_rule: explicit ? "explicit_account" : p.own ? "own_first_ranked" : p.pooled ? "pool_ranked" : "shared_ranked",
+    ranking: { tier: p.tier, score: p.score, weekly_reset: p.weeklyReset } };
 }
 
 async function pick(ctx: Ctx, walkieHome: string): Promise<number> {
   const prov = provider(str(ctx.args, "provider") ?? ctx.args.pos[1]);
-  const { sel } = await pickFor(prov, str(ctx.args, "model") ?? null, walkieHome);
+  const { account, exclude } = selectionFlags(ctx);
+  const { sel } = await pickFor(prov, str(ctx.args, "model") ?? null, walkieHome, account, exclude);
   if (!sel.pick) {
     const line = exhaustedLine(sel);
     if (ctx.json) ctx.out(JSON.stringify({ account: null, waiting_until: sel.waitUntil, next_free: line.next_free, excluded: sel.excluded.map((e) => ({ account: e.id, label: e.label, owner: e.owner ?? null, why: e.why, until: e.until })) }));
-    else ctx.out(`no ${prov} account has room${sel.nextFree ? `; next account frees at ${absTime(sel.nextFree.at, Date.now())}, ${safeTerm(sel.nextFree.label)}${sel.nextFree.owner ? ` (@${safeTerm(sel.nextFree.owner)})` : ""}` : sel.waitUntil ? `; the earliest is usable again at ${absTime(sel.waitUntil, Date.now())}` : ""}`);
+    else ctx.out(`${account ? "the requested account is unavailable" : `no ${prov} account has room`}${sel.nextFree ? `; next account frees at ${absTime(sel.nextFree.at, Date.now())}, ${safeTerm(sel.nextFree.label)}${sel.nextFree.owner ? ` (@${safeTerm(sel.nextFree.owner)})` : ""}` : sel.waitUntil ? `; the earliest is usable again at ${absTime(sel.waitUntil, Date.now())}` : ""}`);
     return EXIT_ALL_EXHAUSTED;
   }
-  if (ctx.json) ctx.out(JSON.stringify(pickJson(sel.pick)));
+  if (ctx.json) ctx.out(JSON.stringify(pickJson(sel.pick, !!account)));
   else ctx.out(`${safeTerm(sel.pick.label)} ${c.dim(`(${sel.pick.id.slice(0, 8)}, ${sel.pick.room === null ? "usage unknown" : `${Math.round(sel.pick.room)}% left`}${sel.pick.source === "peer" ? `, from @${sel.pick.owner}'s vault` : ""})`)}`);
   return EXIT.ok;
 }
@@ -489,9 +629,10 @@ async function exec(ctx: Ctx, walkieHome: string): Promise<number> {
   const prov = provider(str(ctx.args, "provider"));
   const cmd = ctx.args.pos.slice(1);
   if (!cmd.length) throw new UsageError("usage: walkie accounts exec --provider claude|codex -- <command…>");
-  const { src, sel } = await pickFor(prov, str(ctx.args, "model") ?? null, walkieHome);
+  const { account, exclude } = selectionFlags(ctx);
+  const { src, sel } = await pickFor(prov, str(ctx.args, "model") ?? null, walkieHome, account, exclude);
   if (!sel.pick) {
-    ctx.err(JSON.stringify(exhaustedLine(sel)));
+    ctx.err(JSON.stringify(account ? { ...exhaustedLine(sel), walkie: "requested_account_unavailable", account } : exhaustedLine(sel)));
     return EXIT_ALL_EXHAUSTED;
   }
   const p = sel.pick;
@@ -506,6 +647,7 @@ async function exec(ctx: Ctx, walkieHome: string): Promise<number> {
     env.CODEX_HOME = creds.home as string;
   }
   env.WALKIE_ACCOUNT = p.id;
+  env.WALKIE_SWITCH_PID = String(process.pid);
   env.WALKIE_NO_SWITCH = "1"; // the command's own claude/codex must not re-pick through the shims
   let lease: ReturnType<typeof writeLease>;
   try {
@@ -660,7 +802,7 @@ export async function vaultCommand(ctx: Ctx, sub: string): Promise<number | null
     case "exec": return exec(ctx, home);
     case "shims": return shims(ctx, home);
     case "borrow": return borrow(ctx, home);
-    case "lease-limit": return leaseLimit(ctx, home, admitted);
+    case "lease-limit": return leaseLimit(ctx);
     case "allow-proxy": return allowProxy(ctx, home);
     case "trust-cli": return trustCli(ctx, home);
     case "split": return splitCommand(ctx);

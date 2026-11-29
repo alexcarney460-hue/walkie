@@ -53,28 +53,28 @@ describe("grantLease (the owner's machine)", () => {
       .rejects.toMatchObject({ code: "not_allowed", message: expect.stringMatching(/rotates its token.*cannot be leased/) });
   });
 
-  test("four own machines share one 256 hand-out ceiling at their vault holder", async () => {
+  test("own hand-outs exceed both former caps without consuming teammate budget", async () => {
     const { core, alex } = owner();
-    writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 256 }));
     const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
     const clock = now();
-    for (let i = 0; i < 256; i++) await grantLease(core, d, `own-${i % 4}`, alex, body(req({ launcher: "alex", ts: clock })), clock);
-    await expect(grantLease(core, d, "own-0", alex, body(req({ launcher: "alex", ts: clock })), clock))
-      .rejects.toMatchObject({ code: "rate_limited" });
+    for (let i = 0; i < 300; i++) {
+      const launcher = i % 2 ? "alex" : undefined;
+      expect((await grantLease(core, d, "alex-host", alex, body(req({ launcher, ts: clock })), clock)).owner).toBe("alex");
+    }
+    for (let i = 0; i < 10; i++) await grantLease(core, d, "alex-host", alex, body(req({ launcher: "kira", ts: clock })), clock);
+    await expect(grantLease(core, d, "alex-host", alex, body(req({ launcher: "kira", ts: clock })), clock)).rejects.toMatchObject({ code: "rate_limited" });
+    expect((await grantLease(core, d, "alex-host", alex, body(req({ ts: clock })), clock)).owner).toBe("alex");
   });
 
-  test("an owner-hosted teammate seat stays at ten on the same machine as the owner's raised seats", async () => {
+  test("owner probe can be ready when a teammate seat's base budget is exhausted", async () => {
     const { core, alex } = owner();
-    writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 80 }));
     const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
     const clock = now();
+    await expect(probeLease(core, d, "alex-host", alex, { account: A, provider: "claude" }, clock)).rejects.toMatchObject({ code: "unavailable" });
     for (let i = 0; i < 10; i++) await grantLease(core, d, "alex-host", alex, body(req({ launcher: "kira", ts: clock })), clock);
-    await expect(grantLease(core, d, "alex-host", alex, body(req({ launcher: "kira", ts: clock })), clock))
-      .rejects.toMatchObject({ code: "rate_limited" });
-    for (let i = 0; i < 80; i++) await grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: clock })), clock);
-    await expect(grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: clock })), clock))
-      .rejects.toMatchObject({ code: "rate_limited" });
-  });
+    await expect(grantLease(core, d, "alex-host", alex, body(req({ launcher: "kira", ts: clock })), clock)).rejects.toMatchObject({ code: "rate_limited" });
+    expect(await probeLease(core, d, "alex-host", alex, { account: A, provider: "claude" }, clock)).toEqual({ ready: true });
+  }, 10_000);
 
   test("over an hour, the owner's busy fleet does not lift teammate-launched seats on the same machine above ten an hour", async () => {
     const { core, alex } = owner();
@@ -92,94 +92,6 @@ describe("grantLease (the owner's machine)", () => {
     expect(mateOk).toBeLessThanOrEqual(20); // a burst of 10 plus 10 refilled in the hour
   });
 
-  test("a launcher-less request from the same machine does not shrink the owner-launched burst", async () => {
-    const { core, alex } = owner();
-    writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 256 }));
-    const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
-    const clock = now();
-    let granted = 0;
-    for (let i = 0; i < 5; i++) { await grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: clock })), clock); granted++; }
-    await grantLease(core, d, "alex-host", alex, body(req({ ts: clock })), clock); // e.g. `walkie accounts exec` or a pre.11 peer
-    for (let i = 0; i < 100; i++) { await grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: clock })), clock); granted++; }
-    expect(granted).toBe(105);
-    for (let i = 0; i < 9; i++) await grantLease(core, d, "alex-host", alex, body(req({ ts: clock })), clock);
-    await expect(grantLease(core, d, "alex-host", alex, body(req({ ts: clock })), clock)).rejects.toMatchObject({ code: "rate_limited" });
-  });
-
-  test("at the default limit, owner-launched and other requests from one machine share the historical ten", async () => {
-    const { core, alex } = owner();
-    const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
-    const clock = now();
-    for (let i = 0; i < 5; i++) await grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: clock })), clock);
-    for (let i = 0; i < 5; i++) await grantLease(core, d, "alex-host", alex, body(req({ ts: clock })), clock);
-    await expect(grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: clock })), clock)).rejects.toMatchObject({ code: "rate_limited" });
-    await expect(grantLease(core, d, "alex-host", alex, body(req({ ts: clock })), clock)).rejects.toMatchObject({ code: "rate_limited" });
-  });
-
-  test("raising the owner limit from 10 counts owner-launched hand-outs already used this hour", async () => {
-    const { core, alex } = owner();
-    const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
-    const clock = now();
-    for (let i = 0; i < 10; i++) expect((await grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: clock })), clock)).owner).toBe("alex");
-    await expect(grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: clock })), clock)).rejects.toMatchObject({ code: "rate_limited" });
-    writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 80 }));
-    for (let i = 0; i < 70; i++) expect((await grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: clock })), clock)).owner).toBe("alex");
-    await expect(grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: clock })), clock)).rejects.toMatchObject({ code: "rate_limited" });
-  });
-
-  test("readiness sees the owner-launched refill while the base has room", async () => {
-    const { core, alex } = owner();
-    writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 80 }));
-    const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
-    const clock = now();
-    await expect(probeLease(core, d, "alex-host", alex, { account: A, provider: "claude" }, clock)).rejects.toMatchObject({ code: "unavailable" }); // warms the readiness cache
-    for (let i = 0; i < 80; i++) await grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: clock })), clock);
-    await expect(probeLease(core, d, "alex-host", alex, { account: A, provider: "claude" }, clock)).rejects.toMatchObject({ code: "unavailable" });
-    // 45 s refills one hand-out at 80/hour (the base 10/hour would refill an eighth of one).
-    const later = clock + 45_001;
-    expect(await probeLease(core, d, "alex-host", alex, { account: A, provider: "claude" }, later)).toEqual({ ready: true });
-    expect((await grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: later })), later)).owner).toBe("alex");
-  }, 10_000);
-
-  test("on the owner's own machine readiness needs room in both the base and the owner-launched bucket", async () => {
-    const { core, alex } = owner();
-    writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 80 }));
-    const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
-    const clock = now();
-    await expect(probeLease(core, d, "alex-host", alex, { account: A, provider: "claude" }, clock)).rejects.toMatchObject({ code: "unavailable" }); // warms the readiness cache
-    for (let i = 0; i < 10; i++) await grantLease(core, d, "alex-host", alex, body(req({ ts: clock })), clock); // spends the base ten
-    // A probe carries no launcher, and the next seat may be teammate-launched: that one would be refused.
-    await expect(probeLease(core, d, "alex-host", alex, { account: A, provider: "claude" }, clock)).rejects.toMatchObject({ code: "unavailable" });
-    await expect(grantLease(core, d, "alex-host", alex, body(req({ launcher: "kira", ts: clock })), clock)).rejects.toMatchObject({ code: "rate_limited" });
-    // Documented trade-off: an owner-launched seat still gets its hand-out.
-    expect((await grantLease(core, d, "alex-host", alex, body(req({ launcher: "alex", ts: clock })), clock)).owner).toBe("alex");
-  }, 10_000);
-
-  test("a refusal by the person's 256 ceiling spends no per-machine hand-out", async () => {
-    const { core, alex } = owner();
-    writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 256 }));
-    const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
-    const clock = now();
-    for (let i = 0; i < 256; i++) await grantLease(core, d, `own-${i % 4}`, alex, body(req({ launcher: "alex", ts: clock })), clock);
-    for (let i = 0; i < 20; i++) {
-      await expect(grantLease(core, d, "alex-host", alex, body(req({ ts: clock })), clock))
-        .rejects.toMatchObject({ code: "rate_limited", message: expect.stringContaining("this person's machines") });
-    }
-    // 141 s refill ten of the person's 256; the machine's base ten were never spent by the refused retries.
-    const later = clock + 141_000;
-    for (let i = 0; i < 10; i++) await grantLease(core, d, "alex-host", alex, body(req({ ts: later })), later);
-  });
-
-  test("a pre.11 owner node without launcher stays at ten", async () => {
-    const { core, alex } = owner();
-    writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 80 }));
-    const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
-    const clock = now();
-    for (let i = 0; i < 10; i++) await grantLease(core, d, "pre11-owner-node", alex, body(req({ ts: clock })), clock);
-    await expect(grantLease(core, d, "pre11-owner-node", alex, body(req({ ts: clock })), clock))
-      .rejects.toMatchObject({ code: "rate_limited" });
-  });
-
   test("own-fleet hand-outs do not evict a teammate's current usage grant", async () => {
     const { core, alex, kira } = owner();
     writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 256 }));
@@ -193,18 +105,6 @@ describe("grantLease (the owner's machine)", () => {
     }
     expect(core.vaultGrants.valid(teammate.grant, A, "kira-node", clock + 1025 * 30_000)).toBe(true);
   });
-  test("an explicit own-fleet budget admits 80 distinct seats and still bounds the next hand-out", async () => {
-    const { core, alex } = owner();
-    writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 80 }));
-    const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
-    const clock = now();
-    for (let i = 0; i < 80; i++) await grantLease(core, d, "node-own-fleet", alex, body(req({ launcher: "alex" })), clock);
-    await expect(grantLease(core, d, "node-own-fleet", alex, body(req({ launcher: "alex" })), clock)).rejects.toMatchObject({ code: "rate_limited" });
-    await expect(probeLease(core, d, "node-own-fleet", alex, { account: A, provider: "claude" }, clock))
-      .rejects.toMatchObject({ code: "unavailable" });
-    expect((await grantLease(core, d, "node-own-fleet", alex, body(req({ launcher: "alex", ts: clock + 45_001 })), clock + 45_001)).owner).toBe("alex");
-  });
-
   test("own-fleet configuration never increases a different person's hand-out budget", async () => {
     const { core, kira } = owner();
     writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 80 }));
@@ -212,17 +112,6 @@ describe("grantLease (the owner's machine)", () => {
     const clock = now();
     for (let i = 0; i < 10; i++) await grantLease(core, d, "node-other", kira, body(req()), clock);
     await expect(grantLease(core, d, "node-other", kira, body(req()), clock)).rejects.toMatchObject({ code: "rate_limited" });
-  });
-
-  test("invalid own-fleet configuration retains the default limit", async () => {
-    for (const value of [0, -1, 257, 10.5, "80", null]) {
-      const { core, alex } = owner();
-      writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: value }));
-      const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
-      const clock = now();
-      for (let i = 0; i < 10; i++) await grantLease(core, d, "node-own-invalid", alex, body(req()), clock);
-      await expect(grantLease(core, d, "node-own-invalid", alex, body(req()), clock)).rejects.toMatchObject({ code: "rate_limited" });
-    }
   });
 
   test("repeated readiness probes check policy and health without spending hand-outs", async () => {
@@ -236,16 +125,6 @@ describe("grantLease (the owner's machine)", () => {
     await expect(probeLease(core, { ...d, roomLeft: () => 10 }, "node-kira", kira, { account: A, provider: "claude" }, now()))
       .rejects.toMatchObject({ code: "unavailable", message: "lease unavailable" });
   }, 15_000);
-  test("probe refuses after the local hand-out bucket is exhausted without spending capacity", async () => {
-    const { core, alex } = owner();
-    const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
-    for (let i = 0; i < 10; i++) await grantLease(core, d, "node-alex-2", alex, body(req()), now());
-    await expect(probeLease(core, d, "node-alex-2", alex, { account: A, provider: "claude" }, now()))
-      .rejects.toMatchObject({ code: "unavailable", message: "lease unavailable" });
-    await expect(grantLease(core, d, "node-alex-2", alex, body(req()), now()))
-      .rejects.toMatchObject({ code: "rate_limited" });
-    expect(logs.some((l) => l.includes("vault_probe_denied") && l.includes("handout_rate_limited"))).toBe(true);
-  });
   test("probe exposes one unavailable response for owner-side account failures", async () => {
     const cases = [
       { reason: "not_found", entry: [], sharing: true, room: 11 },
@@ -396,7 +275,7 @@ describe("grantLease (the owner's machine)", () => {
     }
   });
 
-  test("replays, stale requests, Codex accounts, unknown accounts and the 11th hand-out in an hour are refused", async () => {
+  test("replays, stale requests, Codex accounts and unknown accounts are refused", async () => {
     const { core, alex } = owner();
     const d = { vault: vault([{ policy: "own" }, { id: "b".repeat(24), provider: "codex", policy: "own" }]), sharing: false, nonces: new NonceBook() };
     const r = req();
@@ -406,9 +285,7 @@ describe("grantLease (the owner's machine)", () => {
     await expect(grantLease(core, d, "node-2", alex, body(req({ account: "b".repeat(24) })), now())).rejects.toMatchObject({ code: "not_found" });
     await expect(grantLease(core, d, "node-2", alex, body(req({ account: "c".repeat(24) })), now())).rejects.toMatchObject({ code: "not_found" });
     await expect(grantLease(core, d, "node-2", alex, { ...body(req()), extra: 1 }, now())).rejects.toMatchObject({ code: "invalid" });
-    // 5 requests above were counted; 5 more pass, the 11th is limited.
-    for (let i = 0; i < 5; i++) await grantLease(core, d, "node-2", alex, body(req()), now());
-    await expect(grantLease(core, d, "node-2", alex, body(req()), now())).rejects.toMatchObject({ code: "rate_limited" });
+    for (let i = 0; i < 11; i++) await grantLease(core, d, "node-2", alex, body(req()), now());
   });
 });
 

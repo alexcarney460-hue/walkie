@@ -4,6 +4,7 @@
 // (TimeoutError)"): never a response body or an exception's text, which could echo a token (ACCOUNTS-FIX-1, Codex 2).
 import { scrubMessage } from "../integrations/scrub.ts";
 import { VERSION } from "../daemon/version.ts";
+import { namedAccountRefusal } from "./refusal.ts";
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -12,6 +13,9 @@ export const USAGE_URLS = {
   codex: "https://chatgpt.com/backend-api/wham/usage",
   kimi: "https://api.kimi.com/coding/v1/usages",
   kimiMe: "https://api.kimi.com/coding/v1/me",
+  googleUserInfo: "https://www.googleapis.com/oauth2/v2/userinfo",
+  googleColabCcu: "https://colab.research.google.com/tun/m/ccu-info?authuser=0",
+  googleColabAssignments: "https://colab.research.google.com/tun/m/assignments?authuser=0",
 } as const;
 const ALLOWED: ReadonlySet<string> = new Set(Object.values(USAGE_URLS));
 
@@ -23,7 +27,8 @@ export const USER_AGENT = `walkie/${VERSION} (usage meter)`;
 export const MAX_RETRY_AFTER_MS = 6 * 3_600_000;
 
 export class UsageHttpError extends Error {
-  constructor(readonly status: number, message: string, readonly retryAfterMs: number | null = null) { super(message); }
+  constructor(readonly status: number, message: string, readonly retryAfterMs: number | null = null, readonly diagnostic?: string,
+    readonly namedRefusal = false) { super(message); }
 }
 
 /** An exception's class name if it is a plain identifier (never its message), else "Error". */
@@ -95,10 +100,16 @@ export async function getUsageJson(fetchFn: FetchLike, url: string, headers: Rec
     if (err instanceof UsageHttpError) throw new UsageHttpError(err.status, err.message, retry);
     throw fail(res.status, `usage response read failed (${errorName(err)})`, retry);
   }
-  if (!res.ok) throw fail(res.status, `HTTP ${res.status}`, retry);
+  if (!res.ok) {
+    const provider = url === USAGE_URLS.claude ? "claude" : url === USAGE_URLS.codex ? "codex" : "kimi";
+    throw new UsageHttpError(res.status, scrubMessage(`HTTP ${res.status}`, [secret], 120), retry, undefined,
+      res.status === 401 && namedAccountRefusal(provider, text));
+  }
+  const clean = text.startsWith(")]}'\n") ? text.slice(5) : text;
   try {
-    return JSON.parse(text);
+    return JSON.parse(clean);
   } catch {
-    throw fail(res.status, "usage response is not JSON");
+    const contentType = (res.headers.get("content-type") ?? "unknown").replace(/[^a-zA-Z0-9/.+;-]/g, "").slice(0, 80);
+    throw new UsageHttpError(res.status, "usage response is not JSON", null, `HTTP ${res.status}; content-type ${contentType}`);
   }
 }

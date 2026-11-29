@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Archive as ArchiveIcon, ArrowUpRight, ChevronRight, Laptop, Server } from "lucide-react";
-import type { AgentState, AgentView, ArchiveCount, NodeView, SeatsView, TeamView } from "../../api/types.ts";
+import type { AgentState, AgentView, ArchiveCount, NodeView, SeatsView } from "../../api/types.ts";
 import { ErrorBoundary } from "../../components/ErrorBoundary.tsx";
 import { PageHeader } from "../../components/Shell.tsx";
 import { ModelServerLoad } from "../../components/MachineStats.tsx";
@@ -44,12 +44,6 @@ function matches(a: AgentView, f: StateFilter): boolean {
 }
 function matchesCloud(a: AgentView, f: StateFilter): boolean {
   return f === "all" || a.effective_state === f;
-}
-
-/** LiveView draws rows only for nodes belonging to listed team members. */
-function defaultLiveAgents(shown: AgentView[], team: TeamView | null, nodes: NodeView[]): AgentView[] {
-  return (team?.members ?? []).flatMap((member) => nodes.filter((node) => node.handle === member.handle)
-    .flatMap((node) => shown.filter((agent) => agent.node === node.node_id)));
 }
 
 /** The live roster split: what Mission Control shows, and per machine what waits in the archive. */
@@ -271,7 +265,6 @@ export function MissionControl({ home = false }: { home?: boolean } = {}) {
   const tab = route.tab === "archive" ? "archive" : "live";
   const { shown, cloud, hidden, archivedTotal } = useRosterSplit();
   const { me, team, nodes, accounts } = useStore();
-  const counted = useMemo(() => defaultLiveAgents(shown, team, nodes), [shown, team, nodes]);
   const compute = useCompute(me?.role === "owner");
   const [renting, setRenting] = useState(false);
   const [localLag, setLocalLag] = useState<LocalLag | null>(null);
@@ -295,7 +288,7 @@ export function MissionControl({ home = false }: { home?: boolean } = {}) {
         <LocalLagBanner lag={localLag} now={now} />
         <UnreachedNotice />
         {home && tab === "live" && <ErrorBoundary scope="item" name="Home"><HomeTop /></ErrorBoundary>}
-        {tab === "live" && <ProjectCountStrip shown={counted} />}
+        {tab === "live" && <ProjectCountStrip shown={shown} />}
         <nav className="tabs" role="tablist" aria-label="Agents">
           <a role="tab" aria-selected={tab === "live"} href={hrefFor({ view: home ? "home" : "agents" })} className={tab === "live" ? "tab-link is-on" : "tab-link"}>Live</a>
           <a role="tab" aria-selected={tab === "archive"} href={hrefFor({ view: home ? "home" : "agents", tab: "archive" })} className={tab === "archive" ? "tab-link is-on" : "tab-link"} data-testid="archive-tab">
@@ -341,7 +334,7 @@ function LiveView({ shown, cloud, hidden, home = false }: { shown: AgentView[]; 
     .map((m) => {
       const machines = nodes.filter((n) => n.handle === m.handle).map((n) => ({
         node: n,
-        agents: sortAgents(shown.filter((a) => a.node === n.node_id && !isCloudAgent(a) && matches(a, stateFilter))),
+        agents: sortAgents(shown.filter((a) => a.node === n.node_id && a.handle === m.handle && !isCloudAgent(a) && matches(a, stateFilter))),
         hidden: hidden.find((h) => h.node === n.node_id),
       }));
       const guests = sortAgents(cloud.filter((a) => a.handle === m.handle && matchesCloud(a, stateFilter)));
@@ -351,6 +344,9 @@ function LiveView({ shown, cloud, hidden, home = false }: { shown: AgentView[]; 
       return { member: m, machines: list, guests, unreported, working: shown.filter((a) => a.handle === m.handle).length };
     })
     .filter((s) => s.machines.length || s.guests.length || s.unreported.length || !filtering);
+  const memberHandles = new Set(members.map((m) => m.handle));
+  const other = sortAgents(shown.filter((a) => (!people.length || people.includes(a.handle)) && matches(a, stateFilter)
+    && !(memberHandles.has(a.handle) && (isCloudAgent(a) || nodes.some((n) => n.node_id === a.node && n.handle === a.handle)))));
 
   return (
     <>
@@ -390,7 +386,7 @@ function LiveView({ shown, cloud, hidden, home = false }: { shown: AgentView[]; 
             call <code>walkie_set_status</code>.
           </p>
         </EmptyState>
-      ) : sections.length === 0 ? (
+      ) : sections.length === 0 && other.length === 0 ? (
         <EmptyState title="Nothing matches these filters">
           <button type="button" className="btn btn-sm" onClick={() => { setStateFilter("all"); setPeople([]); }}>Clear filters</button>
         </EmptyState>
@@ -434,6 +430,15 @@ function LiveView({ shown, cloud, hidden, home = false }: { shown: AgentView[]; 
             )}
           </section>
         ))
+      )}
+
+      {other.length > 0 && (
+        <section className="person" aria-labelledby="other-agents-title">
+          <header className="person-head"><h2 className="person-name" id="other-agents-title">Other</h2></header>
+          <div className="machine"><div className="agent-grid">
+            {groupAgents(other).map((group) => <AgentGroupView key={group.agent.id} group={group} account={accountForAgent(accounts, group.agent)} onOpen={open} />)}
+          </div></div>
+        </section>
       )}
 
       {!home && stateFilter === "all" && <AttentionList agents={attention} onOpen={open} />}

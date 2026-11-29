@@ -3,7 +3,7 @@
 // needs re-login, and unknown. Masked labels only, as the real daemon shares them.
 import type { AccountUsage, AccountView, AccountWindow, ResetClock, ResetResult } from "../../src/protocol/accounts.ts";
 import { clockFromReading } from "../../src/accounts/clock.ts";
-import type { World } from "./world.ts";
+import { nodeIdFor, type World } from "./world.ts";
 
 const MIN = 60_000;
 const H = 60 * MIN;
@@ -87,6 +87,29 @@ const SEEDS: Seed[] = [
     on: [["atlas", []]],
     usage: (now) => ({ at: now - MIN, state: "unknown", reason: "no_usage_api", source: "none", windows: [], until: null }),
   },
+  {
+    // A Claude usage check was rate limited; the earlier measured values remain until their resets.
+    id: "a1c0ffee000000000000000b", provider: "claude", label: "to***@ke***.example", plan: "Max",
+    on: [["tobias-mbp", []]],
+    usage: (now) => ({ ...ok(now, [w("session", 47, 2 * H + 14 * MIN, now), w("weekly", 95, 4 * 24 * H, now)], 2 * H), check_reason: "rate_limited" }),
+    clock: (now) => [rc("session", 2 * H + 14 * MIN, 3 * MIN, now), rc("weekly", 4 * 24 * H, 3 * MIN, now)],
+  },
+  {
+    // A pooled setup token cannot read the usage API.
+    id: "a1c0ffee000000000000000c", provider: "claude", label: "Claude account · pooled", plan: null,
+    on: [["ines-studio", []]], pooled: true,
+    usage: (now) => ({ at: now - 60 * MIN, state: "unknown", reason: "no_usage_api", source: "none", windows: [], until: null }),
+  },
+  {
+    id: "a1c0ffee000000000000000d", provider: "kimi", label: "in***@ke***.example", plan: null,
+    on: [["ines-studio", []]],
+    usage: (now) => ({ at: now - 20 * MIN, state: "unknown", reason: "http_error", error_page: true, source: "none", windows: [], until: null }),
+  },
+  {
+    id: "a1c0ffee000000000000000e", provider: "codex", label: "ChatGPT account", plan: "Plus",
+    on: [["atlas", []]],
+    usage: (now) => ({ at: now - 16 * MIN, state: "unknown", reason: "http_error", error_page: true, source: "none", windows: [], until: null }),
+  },
 ];
 
 /** Seeds the accounts (after the machines exist). */
@@ -107,10 +130,29 @@ export function seedAccounts(world: World): void {
     });
     world.accounts.push({
       key: `${owner}:${s.id}`, id: s.id, provider: s.provider, label: s.label, plan: s.plan, owners: [owner], claimed_by: [],
-      machines, usage, usage_host: usage ? s.on[0]![0] : null, last_seen: now, ...(clock.length ? { clock } : {}),
+      machines, usage, usage_host: usage ? s.on[0]![0] : null, usage_node_id: usage ? machines[0]?.node_id : null, last_seen: now, ...(clock.length ? { clock } : {}),
       ...(s.pooled ? { vault: { policy: "own" as const, company: true as const } } : {}), ...(leases.length ? { leases } : {}),
     });
   }
+  // A second member reports the same login with an anonymous label and a broken local session.
+  // The display joins the identity; the owner's scheduling entries remain separate.
+  const first = world.accounts.find((a) => a.id === "a1c0ffee0000000000000001")!;
+  const other = world.node("sol-x1");
+  // The offline member stays out of capture mode, where the site's proof shows every machine online on the release version.
+  if (process.env.WALKIE_MOCK_CAPTURE !== "1") {
+    const offlineHost = "maren-archive";
+    const offlineId = nodeIdFor(offlineHost);
+    world.nodes.push({ node_id: offlineId, hostname: offlineHost, handle: "maren", ip: "100.88.14.11", port: 7457,
+      online: false, rtt_ms: 0, last_seen: now - 2 * H, behind: 0, last_sync: now - 2 * H });
+    world.accounts = world.accounts.map((a) => a.key !== first.key ? a : { ...a, machines: [...a.machines, {
+      node_id: offlineId, hostname: offlineHost, handle: "maren", online: false, self: false, agents: [],
+      usage: ok(now, [w("session", 90, -H, now)], 2 * H), offline_since: now - 2 * H,
+    }] });
+  }
+  const relogin: AccountUsage = { at: now - MIN, state: "relogin", reason: "login_expired", source: "none", windows: [], until: null };
+  world.accounts.push({ ...first, key: `sol:${first.id}`, label: "Claude account", owners: ["sol"], claimed_by: ["maren"],
+    machines: [{ node_id: other.node_id, hostname: other.hostname, handle: other.handle, online: true, self: false, agents: [], usage: relogin }],
+    usage: relogin, usage_host: other.hostname, usage_node_id: other.node_id, vault: null, leases: [], clock: [], last_seen: now - MIN });
 }
 
 /** Usage creeps up on the accounts in use (the meters fall), as polling would show it. */
@@ -172,8 +214,6 @@ export function mockUseReset(world: World, account: string, requestId: string): 
 export function mockRefresh(world: World, account: string): { status: number; body: unknown } {
   const a = world.accounts.find((x) => x.id === account && x.machines.some((m) => m.self));
   if (!a) return { status: 404, body: { error: { code: "not_found", message: "that account's login is not on this machine" } } };
-  const now = Date.now();
-  world.accounts = world.accounts.map((x) => (x.id === account && x.usage ? { ...x, usage: { ...x.usage, at: now }, machines: x.machines.map((m) => ({ ...m, usage: m.usage ? { ...m.usage, at: now } : m.usage })) } : x));
-  world.broadcast({ type: "accounts", accounts: world.accountViews() });
+  // A scheduled refresh is not a new provider reading. Keep old meters stale until a fixture supplies one.
   return { status: 200, body: { scheduled: true, held: false } };
 }

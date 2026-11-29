@@ -53,6 +53,8 @@ export function cliArgvProblem(args: readonly unknown[]): string | null {
   if (cmd === "skills" && !["", "list", "show", "propose"].includes(sub))
     return "walkie_cli runs skills list, show or propose only; a person handles approval decisions";
   if (cmd === "team" && sub === "link" && pos[1] !== "list") return "walkie_cli doesn't run walkie team link decisions; a person runs them in their terminal";
+  if (cmd === "compute" && (sub === "google" || sub === "colab") && pos[1] === "exec")
+    return "walkie_cli doesn't run walkie compute google exec; run code directly from a shell or terminal";
   if (REFUSED_SUBS[cmd]?.has(sub)) return `walkie_cli doesn't run walkie ${cmd} ${sub}; a person runs it in their terminal or dashboard`;
   for (const a of argv) {
     if (REFUSED_FLAGS.has(a.split("=")[0] as string)) return `${a.split("=")[0]} can't be used here (it reads a terminal or names a program)`;

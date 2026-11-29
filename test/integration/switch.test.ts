@@ -139,6 +139,7 @@ describe("walkie claude (fake Claude Code)", () => {
   test("usage climbs past 95 %: the running session is NOT moved; the next launch starts on the account with the most room", async () => {
     const d = tmp();
     await claudeVault(d);
+    setUsage(d, IDS.a, 0); setUsage(d, IDS.b, 0); // the rows the fake meter bumps, with their generation (WALK-201 C3)
     const launched: Driven[] = [];
     const run = runWrapped(opts(d, "claude", ["--model", "opus", "first"], launched, { FAKE_METER: join(d, "w", "accounts.json"), FAKE_STEP: "48" }));
     await until(() => launched.length === 1 && logOf(d).some((l) => l.turn === "first"));
@@ -281,7 +282,7 @@ describe("walkie codex (fake Codex)", () => {
       const dir = join(home, "vault", "codex", `pending-${acct}`);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       const idt = `${b64({ alg: "none" })}.${b64({ email, "https://api.openai.com/auth": { chatgpt_user_id: `user-${acct}`, chatgpt_plan_type: "pro" } })}.x`;
-      writeFileSync(join(dir, "auth.json"), JSON.stringify({ tokens: { id_token: idt, access_token: `${b64({})}.${b64({ exp: 9_999_999_999 })}.x`, account_id: acct } }), { mode: 0o600 });
+      writeFileSync(join(dir, "auth.json"), JSON.stringify({ tokens: { id_token: idt, refresh_token: `fixture-refresh-${acct}`, access_token: `${b64({})}.${b64({ exp: 9_999_999_999 })}.x`, account_id: acct } }), { mode: 0o600 });
       const ident = identifyCodex({ provider: "codex", dir, isDefault: false });
       if (!ident) throw new Error("fixture login not identified");
       const final = join(home, "vault", "codex", ident.id);
@@ -327,8 +328,9 @@ describe("walkie codex (fake Codex)", () => {
     expect(existsSync(join(d, "codexbase", "auth.json"))).toBe(false);
     expect(ids.length).toBe(2);
     // The session's reading was recorded for the selector and the daemon.
-    const readings = JSON.parse(readFileSync(join(d, "w", "session-readings.json"), "utf8")) as { readings: Record<string, { windows: { used_pct: number }[] }> };
-    expect(Object.values(readings.readings).some((r) => r.windows.some((w) => w.used_pct === 96 || w.used_pct === 100))).toBe(true);
+    // Round 3 item 5 (BRIEF-R6 §3 C3): a wrapped reading is stored under `<id>:<generation>` as { usage, gen }.
+    const readings = JSON.parse(readFileSync(join(d, "w", "session-readings.json"), "utf8")) as { readings: Record<string, { usage: { windows: { used_pct: number }[] } }> };
+    expect(Object.entries(readings.readings).some(([key, r]) => key.startsWith(`${ids[0]}:`) && r.usage.windows.some((w) => w.used_pct === 96 || w.used_pct === 100))).toBe(true);
   }, 30_000);
 
   test("an exec session still running at the limit (JSON session_id, no exit_code): the move waits for its exit", async () => {
@@ -357,7 +359,9 @@ function setUsage(d: string, id: string, used: number, state: "ok" | "exhausted"
   const path = join(d, "w", "accounts.json");
   const data = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as { version: 1; records: Record<string, unknown>[]; kimi_aliases: object } : { version: 1 as const, records: [], kimi_aliases: {} };
   const now = Date.now();
-  const rec = { id, provider: "claude", label: "Claude account", plan: null, dir: `vault:${id}`, is_default: false, last_seen: now, vault: true,
+  // WALK-201 (BRIEF-R6 §3 C3, round 1 Codex 9): a saved vault row carries its credential generation, as the daemon writes it;
+  // a reading without one belongs to no current credential and the selector ignores it.
+  const rec = { id, provider: "claude", label: "Claude account", plan: null, dir: `vault:${id}`, is_default: false, last_seen: now, vault: true, gen: genOf(d)[id],
     reading: { at: now, state, reason: state === "exhausted" ? "limit_reached" : null, source: "api", until, windows: [{ kind: "session", used_pct: used, resets_at: until, window_s: 18000, scope: null }] } };
   writeFileSync(path, JSON.stringify({ ...data, records: [...data.records.filter((r) => r.id !== id), rec] }));
 }
@@ -630,7 +634,7 @@ describe("round 5: Codex routing, refused tokens", () => {
     const b64 = (x: unknown) => Buffer.from(JSON.stringify(x)).toString("base64url");
     const dir = join(home, "vault", "codex", "pending-one");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileSync(join(dir, "auth.json"), JSON.stringify({ tokens: { id_token: `${b64({})}.${b64({ email: "one@example.com", "https://api.openai.com/auth": { chatgpt_plan_type: "pro" } })}.x`, access_token: `${b64({})}.${b64({ exp: 9_999_999_999 })}.x`, account_id: "acct-one" } }), { mode: 0o600 });
+    writeFileSync(join(dir, "auth.json"), JSON.stringify({ tokens: { refresh_token: "fixture-refresh-one", id_token: `${b64({})}.${b64({ email: "one@example.com", "https://api.openai.com/auth": { chatgpt_plan_type: "pro" } })}.x`, access_token: `${b64({})}.${b64({ exp: 9_999_999_999 })}.x`, account_id: "acct-one" } }), { mode: 0o600 });
     const ident = identifyCodex({ provider: "codex", dir, isDefault: false });
     if (!ident) throw new Error("fixture");
     renameSync(dir, join(home, "vault", "codex", ident.id));
@@ -654,7 +658,7 @@ describe("round 5: Codex routing, refused tokens", () => {
     const b64 = (x: unknown) => Buffer.from(JSON.stringify(x)).toString("base64url");
     const dir = join(home, "vault", "codex", "pending-one");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileSync(join(dir, "auth.json"), JSON.stringify({ tokens: { id_token: `${b64({})}.${b64({ email: "one@example.com", "https://api.openai.com/auth": { chatgpt_plan_type: "pro" } })}.x`, access_token: `${b64({})}.${b64({ exp: 9_999_999_999 })}.x`, account_id: "acct-one" } }), { mode: 0o600 });
+    writeFileSync(join(dir, "auth.json"), JSON.stringify({ tokens: { refresh_token: "fixture-refresh-one", id_token: `${b64({})}.${b64({ email: "one@example.com", "https://api.openai.com/auth": { chatgpt_plan_type: "pro" } })}.x`, access_token: `${b64({})}.${b64({ exp: 9_999_999_999 })}.x`, account_id: "acct-one" } }), { mode: 0o600 });
     const ident = identifyCodex({ provider: "codex", dir, isDefault: false });
     if (!ident) throw new Error("fixture");
     renameSync(dir, join(home, "vault", "codex", ident.id));
@@ -678,7 +682,7 @@ describe("round 5: Codex routing, refused tokens", () => {
       const run = runWrapped(opts(d, "claude", [], launched));
       await until(() => launched.length === 1 && logOf(d).filter((l) => l.start).length === before + 1);
       const first = logOf(d).filter((l) => l.start).at(-1)?.fp;
-      launched[0]?.write("refused");
+      launched[0]?.write("refused-plain"); // an UNNAMED 401: a strike (BRIEF.md D2 / BRIEF-R5 item 1: "refused" = authentication_failed is immediate)
       await until(() => launched.length === 2 && logOf(d).filter((l) => l.start).length === before + 2);
       expect(logOf(d).filter((l) => l.start).at(-1)?.fp).toBe(fp(TOK.b)); // moved to the other account
       launched[1]?.write("/exit");
@@ -701,7 +705,7 @@ describe("round 5: Codex routing, refused tokens", () => {
     const d = tmp();
     await claudeVault(d);
     const launched: Driven[] = [];
-    await runWrapped(opts(d, "claude", ["-p", "refused"], launched));
+    await runWrapped(opts(d, "claude", ["-p", "refused-plain"], launched)); // an UNNAMED 401 (BRIEF.md D2 / BRIEF-R5 item 1)
     expect(readMarks(join(d, "w"))[IDS.a]).toMatchObject({ state: "relogin", strikes: 1 });
   }, 30_000);
 });

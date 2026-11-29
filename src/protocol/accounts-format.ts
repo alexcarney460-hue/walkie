@@ -1,9 +1,15 @@
 // Display rules for accounts shared by the CLI and the dashboard. No zod here: the dashboard bundle imports it.
-import type { AccountProvider, AccountUsage, AccountView, AccountWindow, ResetClock, ResetFailure, ResetResult, UsageReason } from "./accounts.ts";
+import type { AccountCompute, AccountProvider, AccountUsage, AccountView, AccountWindow, ResetClock, ResetFailure, ResetResult, UsageReason } from "./accounts.ts";
+import { computeSummaryLine } from "./google-compute.ts";
 
 /** A reading older than this is shown as stale; older than UNKNOWN_MS it is no longer shown as a level. */
 export const STALE_MS = 15 * 60_000;
 export const UNKNOWN_MS = 60 * 60_000;
+export const METERLESS_DISPLAY_MS = 6 * 60 * 60_000 + 5 * 60_000;
+
+export function meterlessWaiting(u: AccountUsage | null | undefined, now: number): boolean {
+  return !!u && ["no_usage_api", "api_key_login", "token_login"].includes(u.reason ?? "") && now - u.at < METERLESS_DISPLAY_MS;
+}
 /** Meter bands on what is LEFT: green ≥ 30 %, amber 10–30 %, red < 10 %. */
 export const AMBER_LEFT = 30;
 export const RED_LEFT = 10;
@@ -11,13 +17,23 @@ export const RED_LEFT = 10;
 export type MeterLevel = "green" | "amber" | "red";
 export type DisplayState = "ok" | "stale" | "unknown" | "exhausted" | "relogin";
 
-export const PROVIDER_NAME: Record<AccountProvider, string> = { claude: "Claude", codex: "Codex", kimi: "Kimi", grok: "Grok" };
+export const PROVIDER_NAME: Record<AccountProvider, string> = { claude: "Claude", codex: "Codex", kimi: "Kimi", grok: "Grok", google: "Google" };
 /** Neutral monograms (no provider logos). */
-export const PROVIDER_MONOGRAM: Record<AccountProvider, string> = { claude: "Cl", codex: "Cx", kimi: "Ki", grok: "Gk" };
+export const PROVIDER_MONOGRAM: Record<AccountProvider, string> = { claude: "Cl", codex: "Cx", kimi: "Ki", grok: "Gk", google: "Go" };
 
 /** What is left of a window, 0–100, rounded to a whole percent. */
 export function leftPct(w: Pick<AccountWindow, "used_pct">): number {
   return Math.max(0, Math.min(100, Math.round(100 - w.used_pct)));
+}
+
+/** A percentage is usable only while its reading still describes this window. */
+export function knownLeftPct(u: AccountUsage | null | undefined, w: AccountWindow, now: number): number | null {
+  if (!u || (u.state !== "ok" && u.state !== "exhausted")) return null;
+  const ownWindow = u.windows.find((own) => own.kind === w.kind && (own.scope ?? null) === (w.scope ?? null));
+  const ownReset = ownWindow ? ownWindow.resets_at : w.resets_at;
+  if (now - u.at > UNKNOWN_MS && !(u.check_reason === "rate_limited" && ownReset !== null && ownReset > now)) return null;
+  if (ownReset !== null && ownReset <= now && u.at < ownReset) return null;
+  return leftPct(w);
 }
 
 export function meterLevel(left: number): MeterLevel {
@@ -53,7 +69,7 @@ export function displayState(u: AccountUsage | null, now: number): DisplayState 
   if (u.state === "exhausted" && (until === null ? now - u.at < GUESSED_RESET_MS : until > now)) return "exhausted";
   if (u.state === "unknown") return "unknown";
   const age = now - u.at;
-  if (age > UNKNOWN_MS) return "unknown";
+  if (age > UNKNOWN_MS && !(u.check_reason === "rate_limited" && u.windows.some((w) => w.resets_at !== null && w.resets_at > now))) return "unknown";
   if (age > STALE_MS) return "stale";
   if (u.state === "exhausted") return "ok"; // the limit lifted since
   return u.windows.some((w) => leftPct(w) <= 0 && (w.resets_at === null || w.resets_at > now)) ? "exhausted" : "ok";
@@ -91,6 +107,19 @@ export function resetText(resetsAt: number | null, now: number): string {
   return resetsAt === null ? "" : resetsAt <= now ? "reset due" : `resets in ${durationShort(resetsAt - now)}`;
 }
 
+/** A reset's countdown and local clock time, including the unconfirmed state after it passes. */
+export function resetWhen(resetsAt: number | null, now: number, timeZone?: string): string {
+  if (resetsAt === null) return "reset time not reported";
+  const local = absTime(resetsAt, now, timeZone);
+  return resetsAt > now ? `${resetText(resetsAt, now)} · ${local}` : `should be full again · reset ${local} · not re-read yet`;
+}
+
+/** A past reset was confirmed when the meter was read after it. */
+export function windowResetWhen(u: AccountUsage | null | undefined, resetsAt: number | null, now: number, timeZone?: string): string {
+  if (resetsAt !== null && resetsAt <= now && u && (u.state === "ok" || u.state === "exhausted") && u.at >= resetsAt) return `reset ${absTime(resetsAt, now, timeZone)}`;
+  return resetWhen(resetsAt, now, timeZone);
+}
+
 /** The exact step to renew a login, on the machine that holds it. */
 export function reloginStep(provider: AccountProvider, hostname: string): string {
   const cmd: Record<AccountProvider, string> = {
@@ -98,15 +127,16 @@ export function reloginStep(provider: AccountProvider, hostname: string): string
     codex: "run `codex login`",
     kimi: "run `kimi`, then type /login",
     grok: "run `grok login`",
+    google: "run `walkie accounts add google --login` (or `colab sessions`)",
   };
   return `On ${hostname}: ${cmd[provider]}`;
 }
 
 const REASON_TEXT: Record<UsageReason, string> = {
-  no_usage_api: "no usage API for this provider",
+  no_usage_api: "this login does not expose a usage meter",
   token_expiring: "login is refreshing; waiting for the CLI",
   no_token: "no login found on the machine",
-  keychain_unavailable: "Keychain did not answer without a prompt",
+  keychain_unavailable: "Keychain did not answer without a prompt; unlock the Mac and run `claude` there to restore access",
   api_key_login: "API-key login (no plan limits to read)",
   http_error: "usage service error",
   rate_limited: "usage service is rate limiting; backing off",
@@ -115,10 +145,29 @@ const REASON_TEXT: Record<UsageReason, string> = {
   identity_pending: "identifying the account",
   not_polled: "not read yet",
   token_login: "token login, account unknown",
+  reading_now: "reading now; waiting for the first usage reading",
 };
 
 export function reasonText(r: UsageReason | null): string {
   return r ? REASON_TEXT[r] : "no reading yet";
+}
+
+export function checkText(u: AccountUsage | null | undefined, provider: AccountProvider): string {
+  if (u?.error_page) return `${PROVIDER_NAME[provider]} usage service returned an error page`;
+  if (u?.check_reason === "rate_limited") return `${PROVIDER_NAME[provider]} limited usage checks`;
+  return reasonText(u?.check_reason ?? u?.reason ?? null);
+}
+
+/** Why this particular window has no trustworthy percentage. Shared by CLI and dashboard. */
+export function windowReason(a: Pick<AccountView, "usage" | "provider">, w: AccountWindow | undefined, resetAt: number | null, now: number): string {
+  const u = a.usage;
+  if (u && now - u.at > UNKNOWN_MS && !u.check_reason && !["no_usage_api", "api_key_login", "token_login"].includes(u.reason ?? "")) return `not read since ${absTime(u.at, now)}`;
+  const ownReset = w?.resets_at ?? resetAt;
+  if (w && ownReset !== null && u && ownReset <= now && u.at < ownReset) return "reset passed; waiting for a new reading";
+  if (u?.check_reason || u?.error_page) return `${checkText(u, a.provider)}; ${u.windows.length ? "last reading" : "last check"} as of ${absTime(u.at, now)}`;
+  if (u?.state === "unknown" || u?.state === "relogin") return reasonText(u.reason);
+  if (!w) return `${PROVIDER_NAME[a.provider]} did not report this window on the latest reading`;
+  return "percentage not reported on the latest reading";
 }
 
 /** Two-letter initials for a handle ("maren" → "MA"). */
@@ -126,15 +175,20 @@ export function initials(handle: string): string {
   return handle.replace(/[^A-Za-z0-9]/g, "").slice(0, 2).toUpperCase() || "?";
 }
 
-/** One line for the CLI and tooltips: "5-hour 44% left (resets in 2h 45m) · Weekly 65% left (resets in 6d 12h)". */
-export function usageLine(a: Pick<AccountView, "usage" | "provider" | "clock">, now: number): string {
+/**
+ * One line for the CLI and tooltips: "5-hour 44% left (resets in 2h 45m) · Weekly 65% left (resets in 6d 12h)".
+ * `timeZone` for tests (as renderAccounts and absTime take it); the viewer's own zone by default.
+ */
+export function usageLine(a: Pick<AccountView, "usage" | "provider" | "clock" | "compute">, now: number, timeZone?: string): string {
   const st = displayState(a.usage, now);
   const ws = mainWindows(a.usage);
   const parts = [ws.session, ws.weekly, ...ws.model].filter((w): w is AccountWindow => !!w)
     .map((w) => {
-      const r = resetText(windowResetAt(a.clock, w), now);
-      return `${windowLabel(w)} ${leftPct(w)}% left${r ? ` (${r})` : ""}`;
+      const resetAt = windowResetAt(a.clock, w);
+      const left = knownLeftPct(a.usage, w, now);
+      return `${windowLabel(w)} ${left === null ? windowReason(a, w, resetAt, now) : `${left}% left`} (${windowResetWhen(a.usage, resetAt, now, timeZone)})`;
     });
+  const compute = a.compute ? computeSummaryLine(a.compute) : "";
   if (st === "relogin") return "needs re-login";
   const avail = clockAvailability(a.clock, a.usage, now);
   const likely = avail.kind === "available_unconfirmed" ? `${AVAILABLE_UNCONFIRMED} · ` : "";
@@ -147,11 +201,17 @@ export function usageLine(a: Pick<AccountView, "usage" | "provider" | "clock">, 
   }
   if (st === "unknown") {
     // RESET-CLOCK-1: no current reading, but the remembered reset times still count down.
-    const known = clockRows(a.clock, now).filter((r) => r.status !== "unknown").map((r) => `${r.label} ${clockText(r, now)}`);
+    const known = clockRows(a.clock, now).map((r) => `${r.label} ${clockText(r, now, timeZone)}`);
     const last = avail.kind === "exhausted" ? `limit reached${avail.until !== null ? ` (${resetText(avail.until, now)})` : ""} · ` : likely;
-    return `${last}unknown · ${reasonText(a.usage?.reason ?? null)}${known.length && !likely ? ` · ${known.join(" · ")}` : ""}`;
+    const reason = a.usage?.error_page ? checkText(a.usage, a.provider) : a.usage && now - a.usage.at > UNKNOWN_MS && !a.usage.check_reason && !["no_usage_api", "api_key_login", "token_login"].includes(a.usage.reason ?? "") ? `not read since ${absTime(a.usage.at, now, timeZone)}` : checkText(a.usage, a.provider);
+    return `${last}${a.usage && now - a.usage.at > STALE_MS && !meterlessWaiting(a.usage, now) ? "stale · " : ""}unknown · ${reason}${known.length ? ` · ${known.join(" · ")}` : ""}${compute ? ` · ${compute}` : ""}`;
   }
-  return `${likely}${parts.join(" · ") || "no windows reported"}${st === "stale" ? " (stale)" : ""}`;
+  const summary = [...parts, ...(compute ? [compute] : [])].join(" · ") || "no windows reported";
+  return `${likely}${summary}${a.usage?.check_reason || a.usage?.error_page ? ` · as of ${absTime(a.usage.at, now, timeZone)} · ${checkText(a.usage, a.provider)}` : st === "stale" ? " (stale)" : ""}`;
+}
+
+export function computeLine(c: AccountCompute | null | undefined): string {
+  return computeSummaryLine(c);
 }
 
 // ---- reset clock (RESET-CLOCK-1) ---------------------------------------------------
@@ -183,11 +243,10 @@ export function clockRows(clock: readonly ResetClock[] | undefined, now: number)
     }));
 }
 
-/** "resets in 2h 14m", "reset passed, not yet confirmed", "reset time not reported". */
-export function clockText(r: Pick<ClockRow, "status" | "resetsAt">, now: number): string {
+/** A remembered window's local reset time, including the unconfirmed state after it passes (`timeZone` for tests). */
+export function clockText(r: Pick<ClockRow, "status" | "resetsAt">, now: number, timeZone?: string): string {
   if (r.status === "unknown" || r.resetsAt === null) return "reset time not reported";
-  if (r.status === "passed") return "reset passed, not yet confirmed";
-  return resetText(r.resetsAt, now);
+  return resetWhen(r.resetsAt, now, timeZone);
 }
 
 /** The remembered entry for a reading's window (same kind and model), if any. */
@@ -263,7 +322,7 @@ export function clockAvailability(clock: readonly ResetClock[] | undefined, usag
  * machine that holds the login (Codex app-server); "web" = only on the provider's own page (Claude: claude.ai
  * Settings > Usage > "Reset for free"); "none" = the provider has no resets (Kimi, Grok).
  */
-export const RESET_REDEEM: Record<AccountProvider, "walkie" | "web" | "none"> = { codex: "walkie", claude: "web", kimi: "none", grok: "none" };
+export const RESET_REDEEM: Record<AccountProvider, "walkie" | "web" | "none"> = { codex: "walkie", claude: "web", kimi: "none", grok: "none", google: "none" };
 
 /** The provider's own usage page, when it has one Sqwakie can link to. */
 export const USAGE_PAGE: Record<AccountProvider, string | null> = {
@@ -271,6 +330,7 @@ export const USAGE_PAGE: Record<AccountProvider, string | null> = {
   codex: null,
   kimi: "https://www.kimi.com/code",
   grok: null,
+  google: "https://colab.research.google.com/signup",
 };
 
 export type ResetsDisplay =

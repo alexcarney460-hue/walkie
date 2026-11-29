@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { admitJoin } from "../../src/daemon/requests.ts";
 import type { VaultEntry } from "../../src/accounts/vault/vault.ts";
 import { ephemeralKey } from "../../src/accounts/vault/seal.ts";
@@ -50,10 +49,7 @@ test("a signed request from a real teammate node stays at ten even when it claim
   expect((await response.json() as { error: { code: string } }).error.code).toBe("rate_limited");
 });
 
-test("the owner's second machine: owner-launched seats use the raised budget; launcher-less requests stay at ten and cannot shrink it", async () => {
-  const path = owner.d.core.paths.config;
-  const current = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown> : {};
-  writeFileSync(path, JSON.stringify({ ...current, vault_own_lease_limit: 40 }));
+test("the owner's second machine has no hand-out cap, while teammate-launched seats remain limited", async () => {
   // The upgraded holder announces the launcher field; the requester learns it from a verified vv exchange.
   await waitFor(() => ownerSecond.d.sync.peerCapabilities(owner.d.nodeId)?.caps.includes("lease_launcher_v1") ?? false,
     { what: "the holder's lease_launcher_v1 capability", timeoutMs: 20_000 });
@@ -66,10 +62,10 @@ test("the owner's second machine: owner-launched seats use the raised budget; la
   const raw = (launcher?: string) => signedPeerFetch(ownerSecond, owner, "/peer/v1/vault/lease", { method: "POST",
     body: JSON.stringify({ account, ...(launcher ? { launcher } : {}), epk: ephemeralKey().publicKey,
       nonce: crypto.randomUUID().replaceAll("-", ""), ts: Date.now() }) });
-  for (let i = 0; i < 5; i++) expect((await seatLease()).token).toMatch(/^sk-ant-oat01-/);
-  for (let i = 0; i < 10; i++) expect((await raw()).status).toBe(200);
-  expect((await raw()).status).toBe(429);
-  expect((await raw("teammate")).status).toBe(429); // another launcher on the owner's machine shares the base ten
-  for (let i = 0; i < 35; i++) expect((await seatLease()).token).toMatch(/^sk-ant-oat01-/); // only the raised bucket has room
-  await expect(seatLease()).rejects.toMatchObject({ status: 429 });
+  for (let i = 0; i < 130; i++) expect((await raw()).status).toBe(200);
+  for (let i = 0; i < 130; i++) expect((await seatLease()).token).toMatch(/^sk-ant-oat01-/);
+  for (let i = 0; i < 10; i++) expect((await raw("teammate")).status).toBe(200);
+  expect((await raw("teammate")).status).toBe(429);
+  expect((await raw()).status).toBe(200);
+  expect((await seatLease()).token).toMatch(/^sk-ant-oat01-/);
 });

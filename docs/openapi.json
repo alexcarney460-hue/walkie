@@ -146,169 +146,6 @@
     }
   ],
   "paths": {
-    "/v1/learn": {
-      "get": {"operationId": "get_learn", "summary": "List this person's active or historical learning rules", "description": "Local personal memory; scope is not supported. Optional all and limit query parameters select history and count.", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "this person and their own agents; no dashboard, phone or scheduled-turn read", "responses": {"200": {"description": "Personal learning entries"}}},
-      "post": {"operationId": "post_learn", "summary": "Add, correct or retract a personal learning rule", "description": "Local personal memory. Accepts add or correct with category, rule, evidence and confidence, or retract with id; records request provenance and synchronizes enabled gbrain.", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "this person and their own agents; no dashboard or phone", "responses": {"200": {"description": "Stored learning entry and gbrain status"}}}
-    },
-    "/v1/learn/confirm": {
-      "post": {"operationId": "post_learn_confirm", "summary": "Confirm a personal learning in the local dashboard", "description": "Requires a live authenticated dashboard session and an enrolled person; body contains the learning id.", "tags": ["memory"], "security": [{"dashboardSession": []}], "x-walkie-agent-policy": "personOnly; authenticated local dashboard session", "responses": {"200": {"description": "Confirmed learning and gbrain status"}}}
-    },
-    "/v1/primer": {
-      "get": {"operationId": "get_primer", "summary": "Read or derive this person's project primer", "description": "Optional project query selects an accessible project; returns unavailable when memory.db is absent.", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "this person and their own agents; no dashboard, phone or scheduled-turn read", "responses": {"200": {"description": "Primer and availability status"}}},
-      "post": {"operationId": "post_primer", "summary": "Set this person's project primer", "description": "Stores project, inProgress, nextStep and blockers in local personal memory.", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "this person and their own agents; no dashboard or phone", "responses": {"200": {"description": "Stored primer"}}}
-    },
-    "/v1/recall": {
-      "get": {"operationId": "get_recall", "summary": "Recall this person's notes and visible project cards", "description": "Requires query q; optional project limits accessible card and note sources. Enabled gbrain and claude-mem results are rechecked against local ownership and visibility.", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "this person and their own agents; no dashboard, phone or scheduled-turn read", "responses": {"200": {"description": "Recall items and optional-source status"}}}
-    },
-    "/v1/memory/status": {
-      "get": {"operationId": "get_memory_status", "summary": "Read personal memory source status", "description": "Reports gbrain, semantic and claude-mem status; agent callers receive only a person-only claude-mem status.", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "this person and their own agents; no dashboard, phone or scheduled-turn read", "responses": {"200": {"description": "Memory source status"}}}
-    },
-    "/v1/memory/gbrain": {
-      "post": {"operationId": "post_memory_gbrain", "summary": "Configure or synchronize local gbrain recall", "description": "Enable, disable and delete require a person-run local CLI; sync may be called by this person's agent.", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly local CLI for configuration; own agent may sync", "responses": {"200": {"description": "Gbrain status"}}}
-    },
-    "/v1/memory/semantic/status": {
-      "get": {"operationId": "get_memory_semantic_status", "summary": "Read this person's semantic memory status", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly; local terminal", "responses": {"200": {"description": "Semantic status"}}}
-    },
-    "/v1/memory/semantic/rebuild": {
-      "post": {"operationId": "post_memory_semantic_rebuild", "summary": "Rebuild this person's semantic memory from eligible notes", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly; local terminal", "responses": {"200": {"description": "Rebuild result and semantic status"}}}
-    },
-    "/v1/memory/entity": {
-      "get": {"operationId": "get_memory_entity", "summary": "List this person's semantic entities, aliases and edges", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly; local terminal", "responses": {"200": {"description": "Entities, aliases, edges and semantic status"}}},
-      "post": {"operationId": "post_memory_entity", "summary": "Edit this person's semantic entity graph", "description": "Supports add, alias, link, unlink, remove and import actions.", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly; local terminal", "responses": {"200": {"description": "Graph action result and semantic status"}}}
-    },
-    "/v1/memory/entity/export": {
-      "get": {"operationId": "get_memory_entity_export", "summary": "Export this person's semantic graph", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly; local terminal", "responses": {"200": {"description": "Semantic graph export"}}}
-    },
-    "/v1/memory/claude-mem": {
-      "get": {"operationId": "get_memory_claude_mem", "summary": "Read this person's claude-mem settings and source status", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly; local terminal", "responses": {"200": {"description": "Claude-mem settings and status"}}},
-      "post": {"operationId": "post_memory_claude_mem", "summary": "Change this person's claude-mem settings", "description": "Supports enable, disable, allow, deny and freshness actions.", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly; local terminal", "responses": {"200": {"description": "Updated claude-mem settings and status"}}}
-    },
-    "/v1/memory/claude-mem/projects": {
-      "get": {"operationId": "get_memory_claude_mem_projects", "summary": "List projects available from this person's enabled claude-mem source", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly; local terminal", "responses": {"200": {"description": "Available claude-mem projects"}}}
-    },
-    "/v1/memory/delete-legacy": {
-      "post": {"operationId": "post_memory_delete_legacy", "summary": "Delete quarantined legacy personal memory", "description": "Requires a live authenticated local dashboard session and exact confirmation text.", "tags": ["memory"], "security": [{"dashboardSession": []}], "x-walkie-agent-policy": "personOnly; authenticated local dashboard session", "responses": {"200": {"description": "Deleted legacy record count"}}}
-    },
-    "/v1/memory/capabilities": {
-      "get": {"operationId": "get_memory_capabilities", "summary": "Read memory injection and recall capabilities by agent runtime", "tags": ["memory"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "this person and their own agents; no dashboard, phone or scheduled-turn read", "responses": {"200": {"description": "Runtime memory capabilities"}}}
-    },
-    "/v1/channels/status": {
-      "get": {
-        "operationId": "get_talkie_channels_status",
-        "summary": "Read linked and blocked web messaging channel states on this machine",
-        "description": "Local person only; also reports whether channel polling is enabled and the ignored count.",
-        "tags": ["talkie"],
-        "security": [{"unixSocket": []}, {"dashboardSession": []}],
-        "x-walkie-agent-policy": "personOnly; no phone, Talkie shell or remote-admin run",
-        "responses": {"200": {"description": "Channel status"}}
-      }
-    },
-    "/v1/channels/health": {
-      "get": {
-        "operationId": "get_talkie_channels_health",
-        "summary": "Read local messaging channel health without opening a browser",
-        "description": "Local person only; includes the damaged quota notice for the dashboard.",
-        "tags": ["talkie"],
-        "security": [{"unixSocket": []}, {"dashboardSession": []}],
-        "x-walkie-agent-policy": "personOnly; no phone, Talkie shell or remote-admin run",
-        "responses": {"200": {"description": "Current channel health and quota damage notice"}}
-      }
-    },
-    "/v1/channels/config": {
-      "get": {
-        "operationId": "get_talkie_channels_config",
-        "summary": "Read the channel warning and its SHA-256 digest",
-        "description": "Local person only. The exact warning digest must be echoed in a later enable request.",
-        "tags": ["talkie"],
-        "security": [{"unixSocket": []}, {"dashboardSession": []}],
-        "x-walkie-agent-policy": "personOnly; no phone, Talkie shell or remote-admin run",
-        "responses": {"200": {"description": "Registered number, enabled state, warning text and warning_sha256"}}
-      },
-      "post": {
-        "operationId": "post_talkie_channels_config",
-        "summary": "Register a number or change channel enablement on this machine",
-        "description": "Local person only. Registration and enabling are separate requests. Enabling requires acknowledge_risk equal to the warning SHA-256. Every change is audited and announced.",
-        "tags": ["talkie"],
-        "security": [{"unixSocket": []}, {"dashboardSession": []}],
-        "x-walkie-agent-policy": "personOnly; no phone, Talkie shell or remote-admin run",
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {
-          "enabled": {"type": "boolean"}, "owner_number": {"type": ["string", "null"]}, "acknowledge_risk": {"type": "string"}
-        }, "additionalProperties": false}}}},
-        "responses": {"200": {"description": "Updated channel health"}}
-      }
-    },
-    "/v1/channels/link": {
-      "post": {
-        "operationId": "post_talkie_channels_link",
-        "summary": "Open a web messaging app for the person to link it",
-        "description": "Local person only; opens a visible browser for QR scan or sign-in and audits the change.",
-        "tags": ["talkie"],
-        "security": [{"unixSocket": []}, {"dashboardSession": []}],
-        "x-walkie-agent-policy": "personOnly; no phone, Talkie shell or remote-admin run",
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {
-          "channel": {"type": "string", "enum": ["whatsapp-web", "sms-gvoice"]}
-        }, "required": ["channel"], "additionalProperties": false}}}},
-        "responses": {"200": {"description": "Current channel health"}}
-      }
-    },
-    "/v1/channels/reset-quota": {
-      "post": {
-        "operationId": "post_talkie_channels_reset_quota",
-        "summary": "Preserve a damaged messaging quota record and start fresh counters",
-        "description": "Local person only. Refuses a healthy quota record. The damaged file is moved to a timestamped backup; interrupted resets can resume from that backup.",
-        "tags": ["talkie"],
-        "security": [{"unixSocket": []}, {"dashboardSession": []}],
-        "x-walkie-agent-policy": "personOnly; no phone, Talkie shell or remote-admin run",
-        "responses": {"200": {"description": "Updated channel health and the preserved backup path"}}
-      }
-    },
-    "/v1/browser/config": {
-      "get": {
-        "operationId": "get_browser_config",
-        "summary": "Read this machine's browser switch, seat allowlist and extra denied domains",
-        "description": "Person on this machine only. Browser use is off by default.",
-        "tags": ["talkie"],
-        "security": [{"unixSocket": []}, {"dashboardSession": []}],
-        "responses": {"200": {"description": "Browser settings"}}
-      },
-      "post": {
-        "operationId": "post_browser_config",
-        "summary": "Change this machine's browser access",
-        "description": "Person on this machine only. Turning off or changing the allowlist or denylist closes active contexts.",
-        "tags": ["talkie"],
-        "security": [{"unixSocket": []}, {"dashboardSession": []}],
-        "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {
-          "enabled": {"type": "boolean"}, "allowed_agents": {"type": "array", "items": {"type": "string"}},
-          "denylist": {"type": "array", "items": {"type": "string"}}
-        }, "additionalProperties": false}}}},
-        "responses": {"200": {"description": "Updated browser settings"}}
-      }
-    },
-    "/v1/browser/action": {
-      "post": {
-        "operationId": "post_browser_action",
-        "summary": "Run one Talkie or explicitly allowed seat browser action",
-        "description": "A live Talkie person conversation or allowed seat identity is required. Sensitive clicks create a direct ask and execute only after a person answers with the exact code.",
-        "tags": ["talkie"],
-        "security": [{"unixSocket": []}],
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {
-          "op": {"type": "string", "enum": ["open", "read", "screenshot", "click", "type", "select", "submit"]},
-          "url": {"type": "string"}, "ref": {"type": "string"}, "text": {"type": "string"}, "value": {"type": "string"}
-        }, "required": ["op"], "additionalProperties": false}}}},
-        "responses": {"200": {"description": "Browser result, optional PNG screenshot and confirmation request"}}
-      }
-    },
-    "/v1/browser/review/{id}": {
-      "get": {
-        "operationId": "get_browser_review",
-        "summary": "Review a pending browser action and its screenshot",
-        "description": "Person on this machine only; expires with the pending action.",
-        "tags": ["talkie"],
-        "security": [{"unixSocket": []}, {"dashboardSession": []}],
-        "parameters": [{"name": "id", "in": "path", "required": true, "example": "123e4567-e89b-12d3-a456-426614174000", "schema": {"type": "string", "format": "uuid"}}],
-        "responses": {"200": {"description": "Plain summary and base64 PNG screenshot"}}
-      }
-    },
     "/v1/accounts": {
       "get": {
         "operationId": "get_accounts",
@@ -2692,6 +2529,172 @@
         "x-walkie-handler": "src/daemon/local-api.ts"
       }
     },
+    "/v1/browser/action": {
+      "post": {
+        "operationId": "post_browser_action",
+        "summary": "Run one Talkie or explicitly allowed seat browser action",
+        "description": "A live Talkie person conversation or allowed seat identity is required. Sensitive clicks create a direct ask and execute only after a person answers with the exact code.",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "enum": [
+                      "open",
+                      "read",
+                      "screenshot",
+                      "click",
+                      "type",
+                      "select",
+                      "submit"
+                    ]
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "ref": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Browser result, optional PNG screenshot and confirmation request"
+          }
+        }
+      }
+    },
+    "/v1/browser/config": {
+      "get": {
+        "operationId": "get_browser_config",
+        "summary": "Read this machine's browser switch, seat allowlist and extra denied domains",
+        "description": "Person on this machine only. Browser use is off by default.",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Browser settings"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_browser_config",
+        "summary": "Change this machine's browser access",
+        "description": "Person on this machine only. Turning off or changing the allowlist or denylist closes active contexts.",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "allowed_agents": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "denylist": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated browser settings"
+          }
+        }
+      }
+    },
+    "/v1/browser/review/{id}": {
+      "get": {
+        "operationId": "get_browser_review",
+        "summary": "Review a pending browser action and its screenshot",
+        "description": "Person on this machine only; expires with the pending action.",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "example": "123e4567-e89b-12d3-a456-426614174000",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Plain summary and base64 PNG screenshot"
+          }
+        }
+      }
+    },
     "/v1/channels": {
       "post": {
         "operationId": "post_channels",
@@ -2905,6 +2908,196 @@
         "x-walkie-handler": "src/daemon/local-routes.ts"
       }
     },
+    "/v1/channels/config": {
+      "get": {
+        "operationId": "get_talkie_channels_config",
+        "summary": "Read the channel warning and its SHA-256 digest",
+        "description": "Local person only. The exact warning digest must be echoed in a later enable request.",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; no phone, Talkie shell or remote-admin run",
+        "responses": {
+          "200": {
+            "description": "Registered number, enabled state, warning text and warning_sha256"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_talkie_channels_config",
+        "summary": "Register a number or change channel enablement on this machine",
+        "description": "Local person only. Registration and enabling are separate requests. Enabling requires acknowledge_risk equal to the warning SHA-256. Every change is audited and announced.",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; no phone, Talkie shell or remote-admin run",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "owner_number": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "acknowledge_risk": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated channel health"
+          }
+        }
+      }
+    },
+    "/v1/channels/health": {
+      "get": {
+        "operationId": "get_talkie_channels_health",
+        "summary": "Read local messaging channel health without opening a browser",
+        "description": "Local person only; includes the damaged quota notice for the dashboard.",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; no phone, Talkie shell or remote-admin run",
+        "responses": {
+          "200": {
+            "description": "Current channel health and quota damage notice"
+          }
+        }
+      }
+    },
+    "/v1/channels/link": {
+      "post": {
+        "operationId": "post_talkie_channels_link",
+        "summary": "Open a web messaging app for the person to link it",
+        "description": "Local person only; opens a visible browser for QR scan or sign-in and audits the change.",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; no phone, Talkie shell or remote-admin run",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string",
+                    "enum": [
+                      "whatsapp-web",
+                      "sms-gvoice"
+                    ]
+                  }
+                },
+                "required": [
+                  "channel"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current channel health"
+          }
+        }
+      }
+    },
+    "/v1/channels/reset-quota": {
+      "post": {
+        "operationId": "post_talkie_channels_reset_quota",
+        "summary": "Preserve a damaged messaging quota record and start fresh counters",
+        "description": "Local person only. Refuses a healthy quota record. The damaged file is moved to a timestamped backup; interrupted resets can resume from that backup.",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; no phone, Talkie shell or remote-admin run",
+        "responses": {
+          "200": {
+            "description": "Updated channel health and the preserved backup path"
+          }
+        }
+      }
+    },
+    "/v1/channels/status": {
+      "get": {
+        "operationId": "get_talkie_channels_status",
+        "summary": "Read linked and blocked web messaging channel states on this machine",
+        "description": "Local person only; also reports whether channel polling is enabled and the ignored count.",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; no phone, Talkie shell or remote-admin run",
+        "responses": {
+          "200": {
+            "description": "Channel status"
+          }
+        }
+      }
+    },
     "/v1/compute/credit": {
       "post": {
         "operationId": "post_compute_credit",
@@ -3067,6 +3260,406 @@
           "adminGate"
         ],
         "x-walkie-handler": "src/daemon/compute/routes.ts"
+      }
+    },
+    "/v1/compute/google/adopt": {
+      "post": {
+        "operationId": "post_compute_google_adopt",
+        "summary": "Adopt live external Google Colab VMs under Sqwakie keep-alive",
+        "description": "Discovers live Colab assignments not yet tracked by Sqwakie and optionally repairs colab-cli sessions.json.",
+        "tags": [
+          "compute"
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "x-walkie-agent-policy": "agents allowed while the person's agent admin switch is on; audited",
+        "x-walkie-guards": [
+          "limitWrite",
+          "adminGate"
+        ],
+        "x-walkie-handler": "src/daemon/compute/google-routes.ts"
+      }
+    },
+    "/v1/compute/google/exec": {
+      "post": {
+        "operationId": "post_compute_google_exec",
+        "summary": "Run a command inside a Google Colab VM",
+        "description": "Executes a command on a Colab VM using an isolated temporary colab-cli config; CLI/socket only (not exposed to dashboard sessions).",
+        "tags": [
+          "compute"
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "agents allowed while the person's agent admin switch is on; audited; refused by MCP walkie_cli",
+        "x-walkie-guards": [
+          "limitWrite",
+          "adminGate"
+        ],
+        "x-walkie-handler": "src/daemon/compute/google-routes.ts"
+      }
+    },
+    "/v1/compute/google/keepalive": {
+      "post": {
+        "operationId": "post_compute_google_keepalive",
+        "summary": "Send an immediate keep-alive ping to Google Colab VMs",
+        "description": "Pings one or all managed Colab VMs immediately so they do not time out.",
+        "tags": [
+          "compute"
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "x-walkie-agent-policy": "agents allowed while the person's agent admin switch is on; audited",
+        "x-walkie-guards": [
+          "limitWrite",
+          "adminGate"
+        ],
+        "x-walkie-handler": "src/daemon/compute/google-routes.ts"
+      }
+    },
+    "/v1/compute/google/start": {
+      "post": {
+        "operationId": "post_compute_google_start",
+        "summary": "Start a Colab GPU or TPU VM on a Google account",
+        "description": "Selects the requested or highest-CCU eligible Google account, allocates a Colab VM, runs keep-alive pre-flight, and registers keep-alive/idle guard.",
+        "tags": [
+          "compute"
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "x-walkie-agent-policy": "agents allowed while the person's agent admin switch is on; audited",
+        "x-walkie-guards": [
+          "limitWrite",
+          "adminGate"
+        ],
+        "x-walkie-handler": "src/daemon/compute/google-routes.ts"
+      }
+    },
+    "/v1/compute/google/state": {
+      "get": {
+        "operationId": "get_compute_google_state",
+        "summary": "Read Google account Colab CCU balances, eligible GPUs/TPUs, and active VMs",
+        "description": "Probes local and vaulted Google accounts and reports Colab compute balances, burn rates, and active VMs.",
+        "tags": [
+          "compute"
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "x-walkie-agent-policy": "allowed via adminRead; read-only",
+        "x-walkie-guards": [
+          "adminRead"
+        ],
+        "x-walkie-handler": "src/daemon/compute/google-routes.ts"
+      }
+    },
+    "/v1/compute/google/stop": {
+      "post": {
+        "operationId": "post_compute_google_stop",
+        "summary": "Stop one or all Google Colab VMs",
+        "description": "Unassigns a managed or adopted Colab VM by name/endpoint, or all managed VMs.",
+        "tags": [
+          "compute"
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          },
+          {
+            "dashboardSession": []
+          }
+        ],
+        "x-walkie-agent-policy": "agents allowed while the person's agent admin switch is on; audited",
+        "x-walkie-guards": [
+          "limitWrite",
+          "adminGate"
+        ],
+        "x-walkie-handler": "src/daemon/compute/google-routes.ts"
       }
     },
     "/v1/compute/handover/object": {
@@ -8377,6 +8970,58 @@
         "x-walkie-handler": "src/daemon/local-routes.ts"
       }
     },
+    "/v1/learn": {
+      "get": {
+        "operationId": "get_learn",
+        "summary": "List personal learning rules",
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Personal learning entries"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_learn",
+        "summary": "Add, correct or retract a personal learning",
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated learning entry"
+          }
+        }
+      }
+    },
+    "/v1/learn/confirm": {
+      "post": {
+        "operationId": "post_learn_confirm",
+        "summary": "Confirm a personal learning as a dashboard person",
+        "security": [
+          {
+            "dashboardSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Confirmed learning entry"
+          }
+        }
+      }
+    },
     "/v1/license": {
       "get": {
         "operationId": "get_license",
@@ -9906,53 +10551,6 @@
         "x-walkie-handler": "src/integrations/routes.ts"
       }
     },
-    "/v1/skills": {
-      "get": {"operationId": "get_skills", "summary": "List bundled and active team skills", "tags": ["talkie"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "responses": {"200": {"description": "Catalog state and blocked reasons"}}, "x-walkie-handler": "src/daemon/skills/routes.ts"}
-    },
-    "/v1/skills/{name}": {
-      "get": {"operationId": "get_skill", "summary": "Preview exact skill revisions", "tags": ["talkie"], "parameters": [{"name": "name", "in": "path", "required": true, "example": "careful-review", "schema": {"type": "string"}}], "security": [{"unixSocket": []}, {"localBearerToken": []}], "responses": {"200": {"description": "Exact text and SHA-256 for each revision"}}, "x-walkie-handler": "src/daemon/skills/routes.ts"}
-    },
-    "/v1/skills/propose": {
-      "post": {"operationId": "post_skill_propose", "summary": "Propose one prose skill revision", "tags": ["talkie"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}, "additionalProperties": false}}}}, "responses": {"200": {"description": "Pending revision hash or blocked reasons"}}, "x-walkie-handler": "src/daemon/skills/routes.ts"}
-    },
-    "/v1/skills/approve": {
-      "post": {"operationId": "post_skill_approve", "summary": "Person-owner approval of an exact skill hash", "tags": ["talkie"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly; owner only; no phone, dashboard or remote-admin run", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["name", "sha256", "preview_token"], "properties": {"name": {"type": "string"}, "sha256": {"type": "string"}, "preview_token": {"type": "string", "format": "uuid"}}, "additionalProperties": false}}}}, "responses": {"200": {"description": "Signed approval and local installation result"}}, "x-walkie-handler": "src/daemon/skills/routes.ts"}
-    },
-    "/v1/skills/revoke": {
-      "post": {"operationId": "post_skill_revoke", "summary": "Person-owner revocation of a team skill", "tags": ["talkie"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly; owner only; no phone, dashboard or remote-admin run", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}, "additionalProperties": false}}}}, "responses": {"200": {"description": "Signed revocation and local deactivation result"}}, "x-walkie-handler": "src/daemon/skills/routes.ts"}
-    },
-    "/v1/skills/rollback": {
-      "post": {"operationId": "post_skill_rollback", "summary": "Person-owner rollback to a previously approved hash", "tags": ["talkie"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly; owner only; no phone, dashboard or remote-admin run", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["name", "sha256", "preview_token"], "properties": {"name": {"type": "string"}, "sha256": {"type": "string"}, "preview_token": {"type": "string", "format": "uuid"}}, "additionalProperties": false}}}}, "responses": {"200": {"description": "Signed rollback and local installation result"}}, "x-walkie-handler": "src/daemon/skills/routes.ts"}
-    },
-    "/v1/skills/local": {
-      "post": {"operationId": "post_skill_local", "summary": "Turn one catalog skill on or off on this machine", "tags": ["talkie"], "security": [{"unixSocket": []}, {"localBearerToken": []}], "x-walkie-agent-policy": "personOnly; no phone, dashboard or remote-admin run", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["name", "off"], "properties": {"name": {"type": "string"}, "off": {"type": "boolean"}}, "additionalProperties": false}}}}, "responses": {"200": {"description": "Local activation state"}}, "x-walkie-handler": "src/daemon/skills/routes.ts"}
-    },
-    "/v1/learn": {
-      "get": {"operationId": "get_learn", "summary": "List personal learning rules", "security": [{"unixSocket": []}, {"localBearerToken": []}], "responses": {"200": {"description": "Personal learning entries"}}},
-      "post": {"operationId": "post_learn", "summary": "Add, correct or retract a personal learning", "security": [{"unixSocket": []}, {"localBearerToken": []}], "responses": {"200": {"description": "Updated learning entry"}}}
-    },
-    "/v1/learn/confirm": {
-      "post": {"operationId": "post_learn_confirm", "summary": "Confirm a personal learning as a dashboard person", "security": [{"dashboardSession": []}], "responses": {"200": {"description": "Confirmed learning entry"}}}
-    },
-    "/v1/primer": {
-      "get": {"operationId": "get_primer", "summary": "Read a personal project primer", "security": [{"unixSocket": []}, {"localBearerToken": []}], "responses": {"200": {"description": "Current primer"}}},
-      "post": {"operationId": "post_primer", "summary": "Set a personal project primer", "security": [{"unixSocket": []}, {"localBearerToken": []}], "responses": {"200": {"description": "Updated primer"}}}
-    },
-    "/v1/recall": {
-      "get": {"operationId": "get_recall", "summary": "Recall personal notes and project context", "security": [{"unixSocket": []}, {"localBearerToken": []}], "responses": {"200": {"description": "Recall results"}}}
-    },
-    "/v1/memory/status": {
-      "get": {"operationId": "get_memory_status", "summary": "Read local personal gbrain status", "security": [{"unixSocket": []}, {"localBearerToken": []}], "responses": {"200": {"description": "Gbrain status"}}}
-    },
-    "/v1/memory/gbrain": {
-      "post": {"operationId": "post_memory_gbrain", "summary": "Configure or sync local personal gbrain", "security": [{"unixSocket": []}, {"localBearerToken": []}], "responses": {"200": {"description": "Gbrain state"}}}
-    },
-    "/v1/memory/delete-legacy": {
-      "post": {"operationId": "post_memory_delete_legacy", "summary": "Delete quarantined legacy memory as a dashboard person", "security": [{"dashboardSession": []}], "responses": {"200": {"description": "Deleted count"}}}
-    },
-    "/v1/memory/capabilities": {
-      "get": {"operationId": "get_memory_capabilities", "summary": "Read personal-memory client capabilities", "security": [{"unixSocket": []}, {"localBearerToken": []}], "responses": {"200": {"description": "Capability map"}}}
-    },
     "/v1/memory": {
       "get": {
         "operationId": "get_memory",
@@ -10322,27 +10920,14 @@
         "x-walkie-handler": "src/daemon/memory/routes.ts"
       }
     },
-    "/v1/memory/backup/identity": {
-      "get": {
-        "operationId": "get_memory_backup_identity",
-        "summary": "Get the local person's backup key identity",
-        "description": "Person-only terminal operation. Returns the local key identifier and Sqwakie home for backup initialization.",
-        "tags": ["memory"],
-        "responses": {
-          "200": { "description": "Backup key identifier and home" },
-          "403": { "description": "Person-only terminal boundary" }
-        },
-        "security": [{ "unixSocket": [] }, { "localBearerToken": [] }],
-        "x-walkie-agent-policy": "person only; agents cannot initialize backups",
-        "x-walkie-handler": "src/daemon/memory/routes.ts"
-      }
-    },
     "/v1/memory/backup": {
       "post": {
         "operationId": "post_memory_backup",
         "summary": "Export or restore an encrypted personal memory backup",
         "description": "Person-only terminal workflow. The recovery key is supplied by the CLI on restore. Agents and dashboard sessions are refused. The backup contains canonical personal records and person-written entities, aliases, and edges.",
-        "tags": ["memory"],
+        "tags": [
+          "memory"
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -10350,26 +10935,279 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "action": { "type": "string", "enum": ["export", "restore"] },
-                  "to": { "type": "string" },
-                  "file": { "type": "string" },
-                  "key": { "type": "string", "writeOnly": true, "pattern": "^[0-9a-f]{64}$" },
-                  "replace": { "type": "boolean" }
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "export",
+                      "restore"
+                    ]
+                  },
+                  "to": {
+                    "type": "string"
+                  },
+                  "file": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "replace": {
+                    "type": "boolean"
+                  }
                 },
-                "required": ["action"]
+                "required": [
+                  "action"
+                ]
               }
             }
           }
         },
         "responses": {
-          "200": { "description": "Backup result" },
-          "400": { "description": "Invalid input, backup, or credential store" },
-          "403": { "description": "Person-only terminal boundary" }
+          "200": {
+            "description": "Backup result"
+          },
+          "400": {
+            "description": "Invalid input, backup, or credential store"
+          },
+          "403": {
+            "description": "Person-only terminal boundary"
+          }
         },
-        "security": [{ "unixSocket": [] }, { "localBearerToken": [] }],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
         "x-walkie-agent-policy": "person only; agents cannot initialize, export, or restore",
-        "x-walkie-guards": ["personOnly", "person", "dispatch: refuseScheduledWrite"],
+        "x-walkie-guards": [
+          "personOnly",
+          "person",
+          "dispatch: refuseScheduledWrite"
+        ],
         "x-walkie-handler": "src/daemon/memory/routes.ts"
+      }
+    },
+    "/v1/memory/backup/identity": {
+      "get": {
+        "operationId": "get_memory_backup_identity",
+        "summary": "Get the local person's backup key identity",
+        "description": "Person-only terminal operation. Returns the local key identifier and Sqwakie home for backup initialization.",
+        "tags": [
+          "memory"
+        ],
+        "responses": {
+          "200": {
+            "description": "Backup key identifier and home"
+          },
+          "403": {
+            "description": "Person-only terminal boundary"
+          }
+        },
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "person only; agents cannot initialize backups",
+        "x-walkie-handler": "src/daemon/memory/routes.ts"
+      }
+    },
+    "/v1/memory/capabilities": {
+      "get": {
+        "operationId": "get_memory_capabilities",
+        "summary": "Read personal-memory client capabilities",
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Capability map"
+          }
+        }
+      }
+    },
+    "/v1/memory/claude-mem": {
+      "get": {
+        "operationId": "get_memory_claude_mem",
+        "summary": "Read this person's claude-mem settings and source status",
+        "tags": [
+          "memory"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; local terminal",
+        "responses": {
+          "200": {
+            "description": "Claude-mem settings and status"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_memory_claude_mem",
+        "summary": "Change this person's claude-mem settings",
+        "description": "Supports enable, disable, allow, deny and freshness actions.",
+        "tags": [
+          "memory"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; local terminal",
+        "responses": {
+          "200": {
+            "description": "Updated claude-mem settings and status"
+          }
+        }
+      }
+    },
+    "/v1/memory/claude-mem/projects": {
+      "get": {
+        "operationId": "get_memory_claude_mem_projects",
+        "summary": "List projects available from this person's enabled claude-mem source",
+        "tags": [
+          "memory"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; local terminal",
+        "responses": {
+          "200": {
+            "description": "Available claude-mem projects"
+          }
+        }
+      }
+    },
+    "/v1/memory/delete-legacy": {
+      "post": {
+        "operationId": "post_memory_delete_legacy",
+        "summary": "Delete quarantined legacy memory as a dashboard person",
+        "security": [
+          {
+            "dashboardSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted count"
+          }
+        }
+      }
+    },
+    "/v1/memory/entity": {
+      "get": {
+        "operationId": "get_memory_entity",
+        "summary": "List this person's semantic entities, aliases and edges",
+        "tags": [
+          "memory"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; local terminal",
+        "responses": {
+          "200": {
+            "description": "Entities, aliases, edges and semantic status"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_memory_entity",
+        "summary": "Edit this person's semantic entity graph",
+        "description": "Supports add, alias, link, unlink, remove and import actions.",
+        "tags": [
+          "memory"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; local terminal",
+        "responses": {
+          "200": {
+            "description": "Graph action result and semantic status"
+          }
+        }
+      }
+    },
+    "/v1/memory/entity/export": {
+      "get": {
+        "operationId": "get_memory_entity_export",
+        "summary": "Export this person's semantic graph",
+        "tags": [
+          "memory"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; local terminal",
+        "responses": {
+          "200": {
+            "description": "Semantic graph export"
+          }
+        }
+      }
+    },
+    "/v1/memory/gbrain": {
+      "post": {
+        "operationId": "post_memory_gbrain",
+        "summary": "Configure or sync local personal gbrain",
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Gbrain state"
+          }
+        }
       }
     },
     "/v1/memory/retract": {
@@ -10554,6 +11392,71 @@
           "dispatch: refuseScheduledWrite / refuseReservedAgent (non-GET)"
         ],
         "x-walkie-handler": "src/daemon/memory/routes.ts"
+      }
+    },
+    "/v1/memory/semantic/rebuild": {
+      "post": {
+        "operationId": "post_memory_semantic_rebuild",
+        "summary": "Rebuild this person's semantic memory from eligible notes",
+        "tags": [
+          "memory"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; local terminal",
+        "responses": {
+          "200": {
+            "description": "Rebuild result and semantic status"
+          }
+        }
+      }
+    },
+    "/v1/memory/semantic/status": {
+      "get": {
+        "operationId": "get_memory_semantic_status",
+        "summary": "Read this person's semantic memory status",
+        "tags": [
+          "memory"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; local terminal",
+        "responses": {
+          "200": {
+            "description": "Semantic status"
+          }
+        }
+      }
+    },
+    "/v1/memory/status": {
+      "get": {
+        "operationId": "get_memory_status",
+        "summary": "Read local personal gbrain status",
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Gbrain status"
+          }
+        }
       }
     },
     "/v1/mobile": {
@@ -16991,6 +17894,42 @@
         "x-walkie-handler": "src/daemon/local-routes.ts"
       }
     },
+    "/v1/primer": {
+      "get": {
+        "operationId": "get_primer",
+        "summary": "Read a personal project primer",
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current primer"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_primer",
+        "summary": "Set a personal project primer",
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated primer"
+          }
+        }
+      }
+    },
     "/v1/projects": {
       "get": {
         "operationId": "get_projects",
@@ -21262,6 +22201,25 @@
         "x-walkie-handler": "src/daemon/provision/routes.ts"
       }
     },
+    "/v1/recall": {
+      "get": {
+        "operationId": "get_recall",
+        "summary": "Recall personal notes and project context",
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recall results"
+          }
+        }
+      }
+    },
     "/v1/seats": {
       "get": {
         "operationId": "get_seats",
@@ -23655,6 +24613,299 @@
           "reserved agent name (dispatch refuseReservedAgent)"
         ],
         "x-walkie-handler": "src/daemon/seats/routes.ts"
+      }
+    },
+    "/v1/skills": {
+      "get": {
+        "operationId": "get_skills",
+        "summary": "List bundled and active team skills",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Catalog state and blocked reasons"
+          }
+        },
+        "x-walkie-handler": "src/daemon/skills/routes.ts"
+      }
+    },
+    "/v1/skills/approve": {
+      "post": {
+        "operationId": "post_skill_approve",
+        "summary": "Person-owner approval of an exact skill hash",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; owner only; no phone, dashboard or remote-admin run",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "sha256",
+                  "preview_token"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "sha256": {
+                    "type": "string"
+                  },
+                  "preview_token": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Signed approval and local installation result"
+          }
+        },
+        "x-walkie-handler": "src/daemon/skills/routes.ts"
+      }
+    },
+    "/v1/skills/local": {
+      "post": {
+        "operationId": "post_skill_local",
+        "summary": "Turn one catalog skill on or off on this machine",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; no phone, dashboard or remote-admin run",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "off"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "off": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Local activation state"
+          }
+        },
+        "x-walkie-handler": "src/daemon/skills/routes.ts"
+      }
+    },
+    "/v1/skills/propose": {
+      "post": {
+        "operationId": "post_skill_propose",
+        "summary": "Propose one prose skill revision",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "text"
+                ],
+                "properties": {
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Pending revision hash or blocked reasons"
+          }
+        },
+        "x-walkie-handler": "src/daemon/skills/routes.ts"
+      }
+    },
+    "/v1/skills/revoke": {
+      "post": {
+        "operationId": "post_skill_revoke",
+        "summary": "Person-owner revocation of a team skill",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; owner only; no phone, dashboard or remote-admin run",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Signed revocation and local deactivation result"
+          }
+        },
+        "x-walkie-handler": "src/daemon/skills/routes.ts"
+      }
+    },
+    "/v1/skills/rollback": {
+      "post": {
+        "operationId": "post_skill_rollback",
+        "summary": "Person-owner rollback to a previously approved hash",
+        "tags": [
+          "talkie"
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "x-walkie-agent-policy": "personOnly; owner only; no phone, dashboard or remote-admin run",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "sha256",
+                  "preview_token"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "sha256": {
+                    "type": "string"
+                  },
+                  "preview_token": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Signed rollback and local installation result"
+          }
+        },
+        "x-walkie-handler": "src/daemon/skills/routes.ts"
+      }
+    },
+    "/v1/skills/{name}": {
+      "get": {
+        "operationId": "get_skill",
+        "summary": "Preview exact skill revisions",
+        "tags": [
+          "talkie"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "example": "careful-review",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "unixSocket": []
+          },
+          {
+            "localBearerToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact text and SHA-256 for each revision"
+          }
+        },
+        "x-walkie-handler": "src/daemon/skills/routes.ts"
       }
     },
     "/v1/ssh/revoke": {
@@ -30809,7 +32060,7 @@
             }
           },
           "429": {
-            "description": "too many hand-outs (code rate_limited)",
+            "description": "local request guard or remote holder rate limit (code rate_limited)",
             "content": {
               "application/json": {
                 "schema": {
@@ -30847,7 +32098,7 @@
       "post": {
         "operationId": "post_vault_probe",
         "summary": "Check another machine's vault can lease an account",
-        "description": "Unix socket only. Does not consume the lease hand-out budget (only checks it). Provider defaults to claude.",
+        "description": "Unix socket only. Does not consume the lease hand-out budget. A probe has no launcher, so readiness on the holder's own machine does not guarantee room for a teammate-launched seat. The local request guard and separate probe limit still apply. Provider defaults to claude.",
         "tags": [
           "vault"
         ],

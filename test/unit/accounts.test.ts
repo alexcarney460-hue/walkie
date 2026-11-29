@@ -16,7 +16,7 @@ import type { Login } from "../../src/accounts/types.ts";
 import type { Logger } from "../../src/daemon/logger.ts";
 import { runtimeOf } from "../../src/daemon/discovery.ts";
 import { accountJson, renderAccounts } from "../../src/cli/commands/accounts.ts";
-import { displayState, leftPct, meterLevel, usageLine } from "../../src/protocol/accounts-format.ts";
+import { displayState, leftPct, meterLevel, resetWhen, usageLine } from "../../src/protocol/accounts-format.ts";
 import { AccountsSnapshot, MAX_ACCOUNTS_PER_NODE, type AccountSummary, type AccountView } from "../../src/protocol/accounts.ts";
 import { PeerVvRes } from "../../src/protocol/schemas.ts";
 import { fakeFetch, fixture, fixtureText, makeFakeHome, TOKENS } from "../helpers/accounts.ts";
@@ -247,13 +247,13 @@ describe("never refresh, fixed endpoints only", () => {
 });
 
 describe("cadence and failures", () => {
-  test("5 min normally, 60 s once a window is ≥ 80 % used", async () => {
+  test("Claude usage requests keep a five-minute floor even when a window is ≥ 80 % used", async () => {
     const home = freshHome();
     const f = fakeFetch();
     const d = { fetch: f.fetch, keychain: noKeychain, now: Date.now(), keychainBlockedUntil: 0 };
     expect((await pollAccount("claude", login(home, "claude"), claudeIdentityFrom(fixture("claude.json"))!, null, 0, d)).nextInMs).toBe(POLL_MS);
     f.respond.set(USAGE_URLS.claude, () => Response.json({ limits: [{ kind: "session", group: "session", percent: 81, resets_at: null }] }));
-    expect((await pollAccount("claude", login(home, "claude"), claudeIdentityFrom(fixture("claude.json"))!, null, 0, d)).nextInMs).toBe(FAST_POLL_MS);
+    expect((await pollAccount("claude", login(home, "claude"), claudeIdentityFrom(fixture("claude.json"))!, null, 0, d)).nextInMs).toBe(POLL_MS); // Claude usage endpoint has a five-minute floor even near a limit.
   });
 
   test("429 / 5xx back off (5 → 10 → 20 → 30 min) and keep the previous reading; 401 needs a re-login; errors are scrubbed", async () => {
@@ -267,7 +267,7 @@ describe("cadence and failures", () => {
     const seen: number[] = [];
     for (let i = 0; i < 4; i++) {
       const r = await pollAccount("claude", login(home, "claude"), ident, prev, backoff, d);
-      expect(r.reading).toBeNull();
+      expect(r.reading).toMatchObject({ at: prev.at, windows: prev.windows, check_reason: "rate_limited" });
       expect(r.error).not.toContain(TOKENS.claude);
       backoff = r.backoffMs;
       seen.push(r.nextInMs / 60_000);
@@ -277,8 +277,66 @@ describe("cadence and failures", () => {
     expect(first.reading).toMatchObject({ state: "unknown", reason: "rate_limited" });
     f.respond.set(USAGE_URLS.claude, () => new Response("{}", { status: 503 }));
     expect((await pollAccount("claude", login(home, "claude"), ident, null, 0, d)).reading?.reason).toBe("http_error");
-    f.respond.set(USAGE_URLS.claude, () => new Response("{}", { status: 401 }));
+      f.respond.set(USAGE_URLS.claude, () => new Response('{"error":"authentication_failed"}', { status: 401 }));
     expect((await pollAccount("claude", login(home, "claude"), ident, prev, 0, d)).reading).toMatchObject({ state: "relogin", reason: "login_expired" });
+  });
+
+  test("a blocked Keychain keeps the prior reading and explains why it cannot check", async () => {
+    const home = freshHome();
+    const now = Date.now();
+    const prev = parseClaudeUsage(fixture("claude-usage.json"), now - 60_000);
+    const r = await pollAccount("claude", login(home, "claude"), claudeIdentityFrom(fixture("claude.json"))!, prev, 0,
+      { fetch: fakeFetch().fetch, keychain: noKeychain, now, keychainBlockedUntil: now + 6 * 3_600_000 });
+    expect(r.reading).toMatchObject({ at: prev.at, windows: prev.windows, check_reason: "keychain_unavailable" });
+    expect(r.nextInMs).toBe(6 * 3_600_000);
+  });
+
+  test("a non-JSON Codex usage response backs off and gives an error-page reason", async () => {
+    const home = freshHome();
+    const f = fakeFetch();
+    f.respond.set(USAGE_URLS.codex, () => new Response("<html>error</html>", { status: 200, headers: { "Content-Type": "text/html" } }));
+    const r = await pollAccount("codex", login(home, "codex"), codexIdentityFrom(fixture("codex-auth.json"))!, null, 0,
+      { fetch: f.fetch, keychain: noKeychain, now: Date.now(), keychainBlockedUntil: 0 });
+    expect(r.reading).toMatchObject({ reason: "http_error", error_page: true });
+    expect(r.nextInMs).toBeGreaterThanOrEqual(POLL_MS);
+    expect(r.error).toContain("content-type text/html");
+  });
+
+  test("a Codex usage response upgrades an anonymous account with a masked label", async () => {
+    const home = freshHome();
+    const f = fakeFetch();
+    f.respond.set(USAGE_URLS.codex, () => Response.json(fixture("codex-usage.json")));
+    const ident = { ...codexIdentityFrom(fixture("codex-auth.json"))!, label: "ChatGPT account" };
+    const r = await pollAccount("codex", login(home, "codex"), ident, null, 0,
+      { fetch: f.fetch, keychain: noKeychain, now: Date.now(), keychainBlockedUntil: 0 });
+    expect(r.identity?.label).toBe("de***@ex***.test");
+    expect(r.identity?.id).toBe(ident.id);
+  });
+
+  test("identical discovery scans do not republish a Codex label learned from usage", async () => {
+    const home = freshHome();
+    const authPath = join(home, ".codex", "auth.json");
+    const auth = JSON.parse(readFileSync(authPath, "utf8")) as { tokens: { id_token: string } };
+    const pieces = auth.tokens.id_token.split(".");
+    const claims = JSON.parse(Buffer.from(pieces[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
+    delete claims.email;
+    auth.tokens.id_token = `${pieces[0]}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.${pieces[2]}`;
+    writeFileSync(authPath, JSON.stringify(auth));
+    const f = fakeFetch();
+    f.respond.set(USAGE_URLS.codex, () => Response.json(fixture("codex-usage.json")));
+    const published: AccountsSnapshot[] = [];
+    const walkieHome = join(root, `w${n++}`);
+    mkdirSync(walkieHome, { recursive: true });
+    const svc = new AccountsService(walkieHome, log, (s) => published.push(s), { home, fetch: f.fetch, keychain: noKeychain, tickMs: 3_600_000 });
+    const sessions = [{ agent: "cx-label", runtime: "codex" as const }];
+    svc.observe(sessions);
+    await svc.tick();
+    expect(f.calls).toEqual([USAGE_URLS.codex]);
+    expect(svc.snapshot().accounts[0]?.label).toBe("de***@ex***.test");
+    const before = published.length;
+    for (let i = 0; i < 5; i++) svc.observe(sessions);
+    expect(published.length).toBe(before);
+    svc.stop();
   });
 
   test("Codex falls back to its session files while the endpoint fails", async () => {
@@ -386,11 +444,33 @@ describe("display rules", () => {
     expect(displayState(u({ state: "exhausted", until: now + 60_000 }), now)).toBe("exhausted");
     expect(displayState(u({ state: "exhausted", until: now - 1 }), now)).toBe("ok");
     expect(displayState(u({ state: "relogin" }), now)).toBe("relogin");
-    expect(usageLine({ provider: "claude", usage: u() }, now)).toBe("5-hour 80% left (resets in 1m)");
+    expect(usageLine({ provider: "claude", usage: u() }, now)).toBe(`5-hour 80% left (${resetWhen(now + 1, now)})`);
   });
 });
 
 describe("recording service", () => {
+  test("a known reset schedules a provider re-read before the ordinary five-minute poll", async () => {
+    const home = freshHome();
+    const walkieHome = join(root, `reset-reread-${n++}`);
+    mkdirSync(walkieHome, { recursive: true });
+    const f = fakeFetch();
+    let now = Date.now();
+    const resetAt = now + 2 * 60_000;
+    f.respond.set(USAGE_URLS.claude, () => new Response(JSON.stringify({ five_hour: {
+      utilization: 20, resets_at: new Date(resetAt).toISOString(),
+    } }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    const svc = new AccountsService(walkieHome, log, () => undefined, { home, fetch: f.fetch, keychain: noKeychain, clock: () => now });
+    svc.observe([{ agent: "claude-reset", runtime: "claude-code" }]);
+    await svc.tick();
+    expect(f.calls.filter((url) => url === USAGE_URLS.claude)).toHaveLength(1);
+    now = resetAt + 59_000;
+    await svc.tick();
+    expect(f.calls.filter((url) => url === USAGE_URLS.claude)).toHaveLength(1);
+    now = resetAt + 60_000;
+    await svc.tick();
+    expect(f.calls.filter((url) => url === USAGE_URLS.claude)).toHaveLength(2);
+  });
+
   test("a vault home created and removed between polls still fences its shared rollout", async () => {
     const home = freshHome({ codexExpiresAt: AT + 60_000 });
     const walkieHome = join(root, `codex-between-${n++}`);
@@ -558,7 +638,7 @@ describe("walkie accounts output", () => {
     const relogin = renderAccounts([view({ provider: "codex", usage: { at: now, state: "relogin", reason: "login_expired", source: "none", until: null, windows: [] } })], now);
     expect(relogin).toContain("needs re-login — On alex-mbp: run `codex login`");
     expect(renderAccounts([], now)).toContain("No accounts recorded yet");
-    expect(renderAccounts([view({ claimed_by: ["mallory"] })], now)).toContain("also reported by mallory (unverified, listed separately)");
+    expect(renderAccounts([view({ claimed_by: ["mallory"] })], now)).toContain("also reported by mallory (unverified for scheduling)");
   });
   test("re-login hint names the machine that reported it", () => {
     const expired = { at: now, state: "relogin" as const, reason: "login_expired" as const, source: "none" as const, until: null, windows: [] };

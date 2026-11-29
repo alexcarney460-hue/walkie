@@ -25,7 +25,7 @@ const NOT_A_SESSION: Record<Exclude<AgentRuntime, "hermes">, ReadonlySet<string>
   codex: new Set(["app-server", "mcp", "mcp-server", "login", "logout", "completion", "proto", "debug", "apply", "--version", "-V", "-h", "--help"]),
   kimi: new Set(["mcp", "migrate", "--version", "-V", "-h", "--help"]),
   grok: new Set(["login", "logout", "mcp", "update", "completions", "--version", "-V", "-h", "--help"]),
-  gemini: new Set(["mcp", "extensions", "--version", "-v", "-h", "--help"]),
+  gemini: new Set(["acp", "agent", "agents", "changelog", "conversations", "extensions", "help", "install", "mcp", "mic-serve", "models", "plugin", "plugins", "remote-control", "update", "--version", "-v", "-h", "--help"]),
   opencode: new Set(["serve", "web", "mcp", "auth", "models", "upgrade", "uninstall", "stats", "export", "import", "github", "--version", "-v", "-h", "--help"]),
 };
 
@@ -35,7 +35,7 @@ const HEADLESS_FLAGS: Record<AgentRuntime, ReadonlySet<string>> = {
   codex: new Set(),
   kimi: new Set(["-p", "--print", "--prompt"]),
   grok: new Set(["-p", "--prompt", "--prompt-file"]),
-  gemini: new Set(["-p", "--prompt"]),
+  gemini: new Set(["-p", "--print", "--prompt", "--input-format", "--output-format"]),
   opencode: new Set(),
   hermes: new Set(["-z"]),
 };
@@ -62,7 +62,7 @@ function runtimeOfExe(exe: string): AgentRuntime | null {
   if (exe === "codex") return "codex";
   if (exe === "kimi" || exe === "kimi-code") return "kimi"; // Kimi Code sets process.title = "kimi-code"
   if (exe === "grok" || /^grok-\d+\.\d+\.\d+-/.test(exe)) return "grok"; // ~/.grok/downloads/grok-<version>-<os>-<arch>
-  if (exe === "gemini") return "gemini";
+  if (exe === "gemini" || exe === "agy") return "gemini";
   if (exe === "opencode" || exe === ".opencode") return "opencode";
   if (exe === "hermes" || exe === "hermes-agent" || exe === "hermes-acp") return "hermes"; // hermes-acp = `hermes acp`
   return null;
@@ -139,7 +139,7 @@ const ARITY: Record<AgentRuntime | "node" | "bun", Arity> = {
   },
   kimi: { value: new Set(["-m", "--model", "-w", "--work-dir", "--agent", "--agent-file", "--mcp-config-file", "-S", "--session", "--config", "--config-file"]) },
   grok: { value: new Set(["-m", "--model", "--prompt-file", "--cwd", "--permission-mode", "--reasoning-effort", "-p", "--prompt"]) },
-  gemini: { value: new Set(["-m", "--model", "-p", "--prompt", "-i", "--prompt-interactive", "--approval-mode", "--proxy", "-e", "--extensions"]) },
+  gemini: { value: new Set(["-m", "--model", "-p", "--print", "--prompt", "-i", "--prompt-interactive", "--approval-mode", "--proxy", "-e", "--extensions", "--add-dir", "--agent", "--conversation", "-r", "--resume", "--effort", "--input-format", "--json-schema", "--log-file", "--mode", "--output-format", "--print-timeout", "--project", "--settings"]) },
   opencode: { value: new Set(["-m", "--model", "--agent", "-s", "--session", "--port", "--hostname", "--log-level", "--prompt"]) },
   hermes: { value: new Set([...HERMES_VALUE_FLAGS, ...HERMES_PROFILE_FLAGS]), optional: new Set(HERMES_OPTIONAL_VALUE_FLAGS) },
   node: { value: new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--inspect-port",

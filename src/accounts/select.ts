@@ -234,7 +234,7 @@ export function select(cands: readonly Candidate[], o: SelectOptions): Selection
       if (last === null) { out(c, `usage unknown: the last ${PERSONAL_RESERVE_PCT}% kept for its person can't be checked`, null); continue; }
       if (last - PERSONAL_RESERVE_PCT <= 0) { out(c, `kept for its person (the last ${PERSONAL_RESERVE_PCT}%)`, recoveryAt(c.usage, o.model, o.now), true, true); continue; }
     }
-    const u = c.usage && o.now - c.usage.at <= READING_MAX_AGE_MS ? c.usage : null;
+    const u = c.usage && (c.usage.state === "relogin" || o.now - c.usage.at <= READING_MAX_AGE_MS) ? c.usage : null;
     if (u?.state === "relogin") { out(c, "needs re-login", null); continue; }
     if (u?.state === "exhausted" && usageUntil(u) === null) { out(c, "limit reached", null, true, true); continue; }
     const weekly = u?.windows.find((w) => w.kind === "weekly")?.resets_at ?? null;

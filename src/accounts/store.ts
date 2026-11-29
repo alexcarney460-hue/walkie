@@ -10,7 +10,7 @@
 import { closeSync, copyFileSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, writeSync, chmodSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
-import { AccountProvider, AccountUsage } from "../protocol/accounts.ts";
+import { AccountCompute, AccountProvider, AccountUsage } from "../protocol/accounts.ts";
 
 /** Accounts kept per machine, in memory and in the file alike (least recently seen dropped first). */
 export const MAX_RECORDS = 64;
@@ -23,11 +23,19 @@ export const RecordRow = z.object({
   /** ACCOUNTS-2: a vault account (re-created from the vault on start; kept here for its last reading, which the
    *  switcher also reads when the daemon does not answer). */
   vault: z.boolean().optional(),
+  /** Vault credential generation; a stored reading applies only to this generation. */
+  gen: z.string().max(40).optional(),
+  /** Comparison digest of a Codex refresh credential, never the credential itself. */
+  fingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  /** Round 7: how the Codex digest was built (sign-in claims or the refresh token); a scheme change alone is not a re-login. */
+  fingerprint_scheme: z.enum(["signin", "token"]).optional().catch(undefined),
   reading: AccountUsage.nullable(),
   /** A local Codex sessions folder was shared with a vault home; old rollouts cannot be assigned to this login. */
   passive_blocked: z.boolean().optional(),
   /** RESET-CLOCK-1: the remembered reset times (validated entry by entry on load; absent in files from pre.5). */
   clock: z.array(z.unknown()).optional().catch(undefined),
+  /** Bundled account compute summary (Google Colab CCUs & active VMs). */
+  compute: AccountCompute.optional().catch(undefined),
 });
 export type RecordRow = z.infer<typeof RecordRow>;
 

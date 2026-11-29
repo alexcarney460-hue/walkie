@@ -2,7 +2,7 @@
 // accounts picture for the team's orchestrator, a suggested split of seats over the logins, the team accounts policy,
 // and the person's controls over their own logins. Nothing here reads or prints a credential.
 import { join } from "node:path";
-import { fleetView, nextFreeByProvider, splitLogin, suggestSplit, type Fleet, type SplitMachine, type SplitResult } from "../../protocol/fleet.ts";
+import { fleetView, mergeFleetAccounts, nextFreeByProvider, splitLogin, suggestSplit, type Fleet, type SplitMachine, type SplitResult } from "../../protocol/fleet.ts";
 
 export { nextFreeByProvider };
 import { readFileSync, writeFileSync } from "node:fs";
@@ -12,9 +12,10 @@ import { absTime, resetText, windowLabel } from "../../protocol/accounts-format.
 import { DEFAULT_TEAM_POLICY, type AccountView, type TeamPolicy } from "../../protocol/accounts.ts";
 import { DEFAULT_HOST_MAX } from "../../protocol/seats.ts";
 import { defang } from "../../protocol/safety.ts";
-import { ACCOUNTS_NOTE } from "../agent-output.ts";
+import { ACCOUNTS_NOTE, accountViewJson } from "../agent-output.ts";
 import { need, str, UsageError } from "../args.ts";
 import { EXIT, type Ctx } from "../context.ts";
+import { renderAccounts } from "./accounts.ts";
 import { c, pad, safeTerm } from "../format.ts";
 
 type Pool = { policy: TeamPolicy; at: number | null; by: string | null };
@@ -29,20 +30,9 @@ function forModel(f: Fleet): Fleet {
   };
 }
 
-export function renderFleet(f: Fleet, pool: Pool, now: number, tz?: string): string {
+export function renderFleet(f: Fleet, pool: Pool, now: number, tz: string | undefined, accounts: readonly AccountView[]): string {
   const lines = [`${c.bold("Accounts across the fleet")} ${c.dim(`· company pool ${pool.policy === "company" ? "on" : "off"}${pool.by ? ` (set by @${safeTerm(pool.by)})` : ""}`)}`];
-  for (const m of f.machines) {
-    lines.push("", `${c.bold(safeTerm(m.hostname))} ${c.dim(`@${safeTerm(m.handle)}${m.self ? " · this machine" : ""}${m.online ? "" : " · offline"}`)}`);
-    for (const a of m.accounts) {
-      const tags = [a.pooled ? "pooled" : a.policy ?? "session login", a.lender ? "lends it" : "", a.needs_relogin ? c.red("needs re-login") : ""].filter(Boolean).join(" · ");
-      lines.push(`  ${pad(a.provider, 7)} ${pad(safeTerm(a.label), 20)} ${c.dim(`@${safeTerm(a.owner)} · ${tags}${a.agents.length ? ` · used by ${safeTerm(a.agents.join(", "))}` : ""}`)}`);
-      for (const w of a.windows) {
-        const used = w.used_pct === null ? "—" : `${Math.round(w.used_pct)}% used`;
-        const reset = w.resets_at === null ? "reset not reported" : w.resets_at > now ? `${resetText(w.resets_at, now)} (${absTime(w.resets_at, now, tz)})` : "reset passed, not yet confirmed";
-        lines.push(`    ${pad(safeTerm(windowLabel({ kind: w.kind, scope: w.scope, window_s: w.window_s, used_pct: 0, resets_at: null })), 16)} ${pad(used, 10)} ${c.dim(`${reset} · seen ${absTime(w.observed_at, now, tz)}`)}`);
-      }
-    }
-  }
+  lines.push("", renderAccounts(mergeFleetAccounts(accounts, now), now, tz));
   if (f.using_now.length) {
     lines.push("", c.bold("In use now"));
     for (const u of f.using_now) lines.push(`  ${safeTerm(u.hostname)}${u.agent ? ` ${safeTerm(u.agent)}` : ""} → ${safeTerm(u.label)} ${c.dim(`(@${safeTerm(u.owner)}'s ${u.provider}${u.verified ? "" : ", unverified"})`)}`);
@@ -57,10 +47,11 @@ export async function fleetCommand(ctx: Ctx): Promise<number> {
   const now = Date.now();
   const f = fleetView(res.accounts, pool.policy, now);
   if (ctx.json) {
-    const body = { at: now, pool, ...(ctx.forAgent ? forModel(f) : f), next_free: nextFreeByProvider(res.accounts, now) };
+    const merged = mergeFleetAccounts(res.accounts, now);
+    const body = { at: now, pool, ...(ctx.forAgent ? forModel(f) : f), accounts: ctx.forAgent ? merged.map(accountViewJson) : merged, next_free: nextFreeByProvider(res.accounts, now) };
     ctx.out(JSON.stringify(ctx.forAgent ? { ...body, trust: "team-member", note: ACCOUNTS_NOTE } : body));
   } else {
-    ctx.out(renderFleet(f, pool, now));
+    ctx.out(renderFleet(f, pool, now, undefined, res.accounts));
   }
   return EXIT.ok;
 }
@@ -94,7 +85,7 @@ export function renderSplit(r: SplitResult, provider: string, now: number, tz?: 
 
 export async function splitCommand(ctx: Ctx): Promise<number> {
   const provider = str(ctx.args, "provider") ?? ctx.args.pos[1] ?? "claude";
-  if (!["claude", "codex", "kimi", "grok"].includes(provider)) throw new UsageError("--provider must be claude, codex, kimi or grok");
+  if (!["claude", "codex", "kimi", "grok", "google"].includes(provider)) throw new UsageError("--provider must be claude, codex, kimi, grok or google");
   const caps = parseCaps(str(ctx.args, "caps"));
   const client = ctx.client();
   const [res, peers, seats] = await Promise.all([client.accounts(), client.peers(), client.seats().catch(() => null)]);

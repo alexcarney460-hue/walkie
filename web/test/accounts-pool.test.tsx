@@ -37,6 +37,7 @@ test("pool on: pooled count, who uses which account now, the personal reserve", 
   expect(t).toContain("2 logins pooled");
   expect(t).toContain("last 10% of each is kept for its person");
   expect(t).toContain("kira-mac cx-9 → al***@ex***.com");
+  expect(panel()).toContain("acct-pool-band lv-green");
   expect(t).toContain("alex-mac cc-1 → al***@ex***.com");
 });
 
@@ -70,4 +71,3 @@ test("the banner: shown on every page while the pool is on and not yet dismissed
   expect(renderToStaticMarkup(<PoolBanner pool={{ policy: "per-account", at: 1, by: "alex" }} />)).toBe("");
   expect(renderToStaticMarkup(<PoolBanner pool={null} />)).toBe("");
 });
-

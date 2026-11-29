@@ -218,7 +218,18 @@ export class DiscoveryFiles {
       pending.sent = true;
       this.activeId = id;
       const worker = this.worker;
-      pending.timer = setTimeout(() => this.replace(worker, true, false, id), FILE_TIMEOUT_MS);
+      const sentAt = Date.now();
+      const onTimeout = (graceUsed: boolean) => {
+        if (this.worker !== worker || this.activeId !== id) return;
+        // If the timer woke up well past FILE_TIMEOUT_MS, the main event loop stalled rather than the worker:
+        // yield one short tick so an already-queued worker.onmessage reply can drain before killing a healthy worker.
+        if (!graceUsed && Date.now() - sentAt > FILE_TIMEOUT_MS + 150) {
+          pending.timer = setTimeout(() => onTimeout(true), 50);
+          return;
+        }
+        this.replace(worker, true, false, id);
+      };
+      pending.timer = setTimeout(() => onTimeout(false), FILE_TIMEOUT_MS);
       try { this.worker.postMessage({ id, op: pending.op, args: pending.args }); }
       catch (error) { this.replace(this.worker, true); }
       return;

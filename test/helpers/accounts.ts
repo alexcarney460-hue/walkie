@@ -1,6 +1,6 @@
 // A fake user home with Claude / Codex / Kimi / Grok logins (fictional fixtures) and a fake fetch that serves the
 // usage endpoints, records every URL and FAILS the test on anything else — a token or refresh endpoint above all.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isAllowedUsageUrl, USAGE_URLS, type FetchLike } from "../../src/accounts/http.ts";
 
@@ -42,7 +42,11 @@ export function makeFakeHome(home: string, o: FakeHomeOptions = {}): string {
   mkdirSync(join(home, ".codex", "sessions"), { recursive: true });
   const auth = fixture("codex-auth.json") as { tokens: Record<string, string> };
   auth.tokens.access_token = codexAccessToken(o.codexExpiresAt ?? now + 5 * 86_400_000);
-  writeFileSync(join(home, ".codex", "auth.json"), JSON.stringify(auth));
+  const codexAuth = join(home, ".codex", "auth.json");
+  writeFileSync(codexAuth, JSON.stringify(auth));
+  // The login predates every session file a test adds: passiveCodexReading keeps only sessions born strictly after
+  // auth.json, and Linux file times are coarse, so a file written right after it can carry the same time.
+  utimesSync(codexAuth, new Date(now - 60_000), new Date(now - 60_000));
   mkdirSync(join(home, ".kimi-code", "credentials"), { recursive: true });
   writeFileSync(join(home, ".kimi-code", "credentials", "kimi-code.json"), JSON.stringify({
     access_token: TOKENS.kimi, refresh_token: "FAKEKIMIREFRESHNEVERSENT", expires_at: o.kimiExpiresAt ?? now + 10 * 60_000, scope: "kimi-code", token_type: "Bearer", expires_in: 900,

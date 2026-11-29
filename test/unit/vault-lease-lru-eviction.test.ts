@@ -3,7 +3,6 @@
 // routeDirect inserted `peer:direct:<fresh id>` for unadmitted keys before refusing them, so 512 of those dropped
 // the exhausted lease bucket and the next hand-out started a fresh ten. These budgets now live in their own store.
 import { afterEach, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
 import type { VaultEntry } from "../../src/accounts/vault/vault.ts";
 import type { TeamPolicy } from "../../src/protocol/accounts.ts";
 import type { Core } from "../../src/daemon/core.ts";
@@ -46,35 +45,18 @@ function floodLimiter(core: Core, clock: number): void {
   for (let i = 0; i < 512; i++) expect(core.limiter.take(`peer:direct:${i}`, core.limits.peer, clock)).toBe(true);
 }
 
-test("an exhausted 10/hour hand-out cap survives 512 unrelated limiter keys", async () => {
+test("an exhausted teammate-launched cap survives unrelated limiter keys while owner requests remain free", async () => {
   const { core, alex } = owner();
   const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
   const clock = now();
-  for (let i = 0; i < 10; i++) expect((await grantLease(core, d, "alex-host", alex, req({ ts: clock }), clock)).owner).toBe("alex");
-  await expect(grantLease(core, d, "alex-host", alex, req({ ts: clock }), clock)).rejects.toMatchObject({ code: "rate_limited" });
+  for (let i = 0; i < 10; i++) await grantLease(core, d, "alex-host", alex, req({ launcher: "kira", ts: clock }), clock);
+  await expect(grantLease(core, d, "alex-host", alex, req({ launcher: "kira", ts: clock }), clock)).rejects.toMatchObject({ code: "rate_limited" });
   floodLimiter(core, clock);
-  await expect(grantLease(core, d, "alex-host", alex, req({ ts: clock }), clock)).rejects.toMatchObject({ code: "rate_limited" });
-  // One token refills in 360 s at 10/hour. The flood must not have started a fresh burst of 10.
+  await expect(grantLease(core, d, "alex-host", alex, req({ launcher: "kira", ts: clock }), clock)).rejects.toMatchObject({ code: "rate_limited" });
+  expect((await grantLease(core, d, "alex-host", alex, req({ ts: clock }), clock)).owner).toBe("alex");
   const later = clock + 360_001;
-  expect((await grantLease(core, d, "alex-host", alex, req({ ts: later }), later)).owner).toBe("alex");
-  await expect(grantLease(core, d, "alex-host", alex, req({ ts: later }), later)).rejects.toMatchObject({ code: "rate_limited" });
-});
-
-test("an exhausted owner-launched cap survives the same flood, and the base cap stays exhausted", async () => {
-  const { core, alex } = owner();
-  writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 80 }));
-  const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
-  const clock = now();
-  for (let i = 0; i < 10; i++) await grantLease(core, d, "alex-host", alex, req({ ts: clock }), clock);
-  await expect(grantLease(core, d, "alex-host", alex, req({ ts: clock }), clock)).rejects.toMatchObject({ code: "rate_limited" });
-  for (let i = 0; i < 80; i++) await grantLease(core, d, "alex-host", alex, req({ launcher: "alex", ts: clock }), clock);
-  await expect(grantLease(core, d, "alex-host", alex, req({ launcher: "alex", ts: clock }), clock)).rejects.toMatchObject({ code: "rate_limited" });
-  floodLimiter(core, clock);
-  await expect(grantLease(core, d, "alex-host", alex, req({ ts: clock }), clock)).rejects.toMatchObject({ code: "rate_limited" });
-  await expect(grantLease(core, d, "alex-host", alex, req({ launcher: "alex", ts: clock }), clock)).rejects.toMatchObject({ code: "rate_limited" });
-  const later = clock + 45_001; // one hand-out at 80/hour
-  expect((await grantLease(core, d, "alex-host", alex, req({ launcher: "alex", ts: later }), later)).owner).toBe("alex");
-  await expect(grantLease(core, d, "alex-host", alex, req({ launcher: "alex", ts: later }), later)).rejects.toMatchObject({ code: "rate_limited" });
+  expect((await grantLease(core, d, "alex-host", alex, req({ launcher: "kira", ts: later }), later)).owner).toBe("alex");
+  await expect(grantLease(core, d, "alex-host", alex, req({ launcher: "kira", ts: later }), later)).rejects.toMatchObject({ code: "rate_limited" });
 });
 
 test("an exhausted lease-probe cap survives the same flood", async () => {
@@ -159,6 +141,24 @@ test("a roster node that is already revoked draws nothing, and coming back start
   expect((await grantLease(core, d, kira.keys.nodeId, caller, req({ ts: clock }), clock)).owner).toBe("alex");
 });
 
+test("a revoked own machine cannot use the unlimited path", async () => {
+  const alexNode = tnode("alex");
+  const ownNode = tnode("alex", alexNode.login, "alex-second");
+  const { team, create } = createTeam(alexNode);
+  const core = makeCore(alexNode, team, cleanups);
+  core.ingest(create, "local");
+  (core as unknown as { log: Logger }).log = spy;
+  const node = { node_id: ownNode.keys.nodeId, login: alexNode.login, hostname: ownNode.hostname, pubkey: ownNode.keys.pubkey, ip: "127.0.0.1", revoked: false };
+  core.emit("team.node", node);
+  const caller: MemberRec = { login: alexNode.login, handle: "alex", role: "owner" };
+  const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
+  const clock = now();
+  expect((await grantLease(core, d, ownNode.keys.nodeId, caller, req({ ts: clock }), clock)).owner).toBe("alex");
+  core.emit("team.node", { ...node, revoked: true });
+  await expect(grantLease(core, d, ownNode.keys.nodeId, caller, req({ ts: clock }), clock)).rejects.toMatchObject({ code: "rate_limited" });
+  await expect(probeLease(core, d, ownNode.keys.nodeId, caller, { account: A, provider: "claude" }, clock)).rejects.toMatchObject({ code: "rate_limited" });
+});
+
 test("a node that leaves the roster cannot mint a fresh cap, and coming back continues the cap it left with", async () => {
   const alexNode = tnode("alex");
   const { team, create } = createTeam(alexNode);
@@ -184,16 +184,6 @@ test("a node that leaves the roster cannot mint a fresh cap, and coming back con
   const later = clock + 361_000;
   expect((await grantLease(core, d, id, caller, req({ ts: later }), later)).owner).toBe("alex");
   await expect(grantLease(core, d, id, caller, req({ ts: later }), later)).rejects.toMatchObject({ code: "rate_limited" });
-});
-
-test("raising the owner-launched limit does not jump an exhausted bucket up to the new capacity", async () => {
-  const { core, alex } = owner();
-  writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 80 }));
-  const d = { vault: vault([{ policy: "own" }]), sharing: false, nonces: new NonceBook() };
-  const clock = now();
-  for (let i = 0; i < 80; i++) await grantLease(core, d, "alex-host", alex, req({ launcher: "alex", ts: clock }), clock);
-  writeFileSync(core.paths.config, JSON.stringify({ vault_own_lease_limit: 256 }));
-  await expect(grantLease(core, d, "alex-host", alex, req({ launcher: "alex", ts: clock }), clock)).rejects.toMatchObject({ code: "rate_limited" });
 });
 
 test("a caller made an observer while the vault read is in flight does not receive the sealed token", async () => {

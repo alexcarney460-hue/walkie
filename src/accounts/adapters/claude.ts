@@ -8,7 +8,8 @@
 //   usage:    GET https://api.anthropic.com/api/oauth/usage (anthropic-beta: oauth-2025-04-20); `limits[]` parsed
 //             generically (session / weekly / weekly per model), five_hour / seven_day as the fallback.
 // Never calls a token or refresh endpoint: an expiring token is skipped until Claude Code refreshes it itself.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -20,6 +21,31 @@ import type { AccessToken, Identity, Login, Reading } from "../types.ts";
 import { num, readingFrom, toMs, window } from "../windows.ts";
 
 export const KEYCHAIN_SERVICE = "Claude Code-credentials";
+
+/** A digest of the stable refresh credential (or setup token), scoped to the account ID. */
+export function claudeFingerprintFrom(raw: string, id: string): string | null {
+  try {
+    const oauth = (JSON.parse(raw) as { claudeAiOauth?: Record<string, unknown> }).claudeAiOauth;
+    const refresh = oauth?.refreshToken;
+    const access = oauth?.accessToken;
+    const expires = oauth?.expiresAt;
+    const setup = typeof access === "string" && /^sk-ant-oat[0-9]{2}-[A-Za-z0-9_-]{16,1024}$/.test(access)
+      && (expires === null || expires === undefined || (typeof expires === "number" && expires > Date.now() + 30 * 86_400_000));
+    const value = typeof refresh === "string" && refresh ? refresh : setup ? access : null;
+    if (typeof value !== "string" || !value || value.length > 8_192) return null;
+    return createHash("sha256").update(`${id.length}:${id}:${value}`).digest("hex");
+  } catch { return null; }
+}
+
+/** File-backed Claude login fingerprint; Keychain-backed defaults are checked asynchronously by the service. */
+export function claudeFingerprint(login: Login, id: string): string | null {
+  const file = join(login.dir, ".credentials.json");
+  try {
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.size > 64 * 1024) return null;
+    return claudeFingerprintFrom(readFileSync(file, "utf8"), id);
+  } catch { return null; }
+}
 export const BETA_HEADER = "oauth-2025-04-20";
 
 /** The global config file for a config dir: ~/.claude.json for the default dir, <dir>/.claude.json otherwise. */
@@ -147,13 +173,19 @@ export function guardedClaudeKeychain(reader: KeychainReader, blockMs: number): 
 
 export type TokenResult = AccessToken | "none" | "keychain_unavailable";
 
-export async function readClaudeToken(login: Login, keychain: KeychainReader, deadlineMs = KEYCHAIN_DEADLINE_MS, minLeftMs = 0, signal?: AbortSignal): Promise<TokenResult> {
+/**
+ * `onRaw` (round 6) sees the credential JSON the token came from, in this call only, so the poller can digest the
+ * credential it actually used (claudeFingerprintFrom) and apply the result to that generation and no other.
+ */
+export async function readClaudeToken(login: Login, keychain: KeychainReader, deadlineMs = KEYCHAIN_DEADLINE_MS, minLeftMs = 0, signal?: AbortSignal,
+  onRaw?: (raw: string) => void): Promise<TokenResult> {
   if (signal?.aborted) return "keychain_unavailable";
   const file = join(login.dir, ".credentials.json");
   if (existsSync(file)) {
     try {
-      const t = claudeTokenFrom(readFileSync(file, "utf8"));
-      if (t && (minLeftMs === 0 || (t.expiresAt !== null && Number.isFinite(t.expiresAt) && t.expiresAt >= Date.now() + minLeftMs))) return t;
+      const raw = readFileSync(file, "utf8");
+      const t = claudeTokenFrom(raw);
+      if (t && (minLeftMs === 0 || (t.expiresAt !== null && Number.isFinite(t.expiresAt) && t.expiresAt >= Date.now() + minLeftMs))) { onRaw?.(raw); return t; }
     } catch { /* fall through */ }
   }
   if (!login.isDefault) return "none";
@@ -169,7 +201,9 @@ export async function readClaudeToken(login: Login, keychain: KeychainReader, de
   clearTimeout(timer);
   if (onAbort) signal?.removeEventListener("abort", onAbort);
   if (raw === "timeout" || raw === "unavailable") return "keychain_unavailable";
-  return (raw && claudeTokenFrom(raw)) || "none";
+  const t = raw ? claudeTokenFrom(raw) : null;
+  if (t && raw) onRaw?.(raw);
+  return t || "none";
 }
 
 const Limit = z.object({
@@ -200,31 +234,33 @@ function limitWindow(raw: unknown): AccountWindow | null {
   return window("other", l.percent as number, resets, null, null);
 }
 
-/** Parses the /api/oauth/usage body. `limits[]` wins; code-named top-level keys (null or not) are ignored. */
+/** Parses the /api/oauth/usage body. Metered top-level windows fill gaps in `limits[]`. */
 export function parseClaudeUsage(body: unknown, at: number): Reading {
   const b = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
   const limits = Array.isArray(b.limits) ? b.limits.slice(0, 32) : [];
-  let windows = limits.map(limitWindow).filter((w): w is AccountWindow => w !== null);
-  if (!windows.length) {
-    const legacy: Array<[string, AccountWindow["kind"], string | null]> = [
-      ["five_hour", "session", null], ["seven_day", "weekly", null], ["seven_day_opus", "weekly_model", "Opus"], ["seven_day_sonnet", "weekly_model", "Sonnet"],
-    ];
-    windows = legacy.flatMap(([key, kind, scope]) => {
-      const w = LegacyWindow.safeParse(b[key]);
-      const u = w.success ? num(w.data.utilization) : null;
-      if (!w.success || u === null) return [];
-      return [window(kind, u, toMs(w.data.resets_at), kind === "session" ? 5 * 3600 : 7 * 86_400, scope)];
-    });
-  }
+  const windows = limits.map(limitWindow).filter((w): w is AccountWindow => w !== null);
+  const legacy: Array<[string, AccountWindow["kind"], string | null]> = [
+    ["five_hour", "session", null], ["seven_day", "weekly", null],
+    ...(limits.length ? [] : [["seven_day_opus", "weekly_model", "Opus"], ["seven_day_sonnet", "weekly_model", "Sonnet"]] as Array<[string, AccountWindow["kind"], string | null]>),
+  ];
+  const fallback = legacy.flatMap(([key, kind, scope]) => {
+    const w = LegacyWindow.safeParse(b[key]);
+    const u = w.success ? num(w.data.utilization) : null;
+    if (!w.success || u === null) return [];
+    return [window(kind, u, toMs(w.data.resets_at), kind === "session" ? 5 * 3600 : 7 * 86_400, scope)];
+  });
+  const keys = new Set(windows.map((w) => `${w.kind}:${w.scope ?? ""}`));
+  const combined = [...windows, ...fallback.filter((w) => !keys.has(`${w.kind}:${w.scope ?? ""}`))];
   // One of each kind (and one per model), in the order the API listed them.
   const seen = new Set<string>();
-  const unique = windows.filter((w) => {
+  const unique = combined.filter((w) => {
     const k = `${w.kind}:${w.scope ?? ""}`;
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
   });
-  return readingFrom(at, unique, "api");
+  const order = { session: 0, weekly: 1, weekly_model: 2, other: 3 } as const;
+  return readingFrom(at, [...unique].sort((a, b) => order[a.kind] - order[b.kind]), "api");
 }
 
 export async function fetchClaudeUsage(fetchFn: FetchLike, token: AccessToken, at: number): Promise<Reading> {

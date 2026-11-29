@@ -194,7 +194,10 @@ test("a launcher removed while the hand-out is in flight never gives the borrowe
     expect(helpRows().some((r) => r.help === false)).toBe(false);
   } finally {
     await configure(["@noor"]);
-    await waitFor(() => olive.d.core.roster.channels.get(channel)?.members?.includes("noor") ? true : null, { timeoutMs: 15_000, what: "noor back on olive" });
+    await waitFor(async () => olive.d.core.roster.channels.get(channel)?.members?.includes("noor")
+      && noor.d.core.roster.channels.get(channel)?.members?.includes("noor")
+      && (await person(noor).seats()).hosts.some((h) => h.hostname === "olive-mac" && h.allows && h.member) ? true : null,
+      { timeoutMs: 15_000, what: "noor back as launcher on olive (synced to noor)" });
   }
 }, 60_000);
 
@@ -217,7 +220,10 @@ test("a launcher removed while the hand-out is in flight writes no Codex lease h
   } finally {
     watcher?.close();
     await configure(["@noor"]);
-    await waitFor(() => olive.d.core.roster.channels.get(channel)?.members?.includes("noor") ? true : null, { timeoutMs: 15_000, what: "noor back on olive" });
+    await waitFor(async () => olive.d.core.roster.channels.get(channel)?.members?.includes("noor")
+      && noor.d.core.roster.channels.get(channel)?.members?.includes("noor")
+      && (await person(noor).seats()).hosts.some((h) => h.hostname === "olive-mac" && h.allows && h.member) ? true : null,
+      { timeoutMs: 15_000, what: "noor back as launcher on olive (synced to noor)" });
   }
 }, 60_000);
 

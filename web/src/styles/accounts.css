@@ -118,6 +118,47 @@
 .acct-label { color: var(--text-3); font-size: var(--fs-12); }
 .acct-machines { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none; font-size: var(--fs-12); }
 .acct-machines li { display: flex; align-items: center; gap: 8px; min-width: 0; }
+
+/* ---- Google Account Compute panel ---- */
+.gcomp-panel {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  background: var(--surface);
+}
+.gcomp-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.gcomp-title { margin: 0; font-size: var(--fs-14); font-weight: 600; }
+.gcomp-sub { margin: 2px 0 0; font-size: var(--fs-12); }
+.gcomp-actions { display: flex; gap: 8px; align-items: center; }
+.gcomp-launch { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.gcomp-field { display: grid; gap: 4px; font-size: var(--fs-12); }
+.gcomp-field select, .gcomp-field input {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-input);
+  border-radius: var(--r-control);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-12);
+}
+.gcomp-vms { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.gcomp-vm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-control);
+  background: var(--surface-2);
+  font-size: var(--fs-12);
+}
+.gcomp-vm-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.gcomp-vm-btns { display: flex; gap: 6px; }
 .acct-machine-name { flex: 1; min-width: 0; color: var(--text-2); }
 .acct-mono, .acct-chip-mono { font-family: var(--font-sans); }
 .acct-machines li.is-off .acct-machine-name { color: var(--text-4); }
@@ -284,6 +325,10 @@
 .acct-pool-policy.is-on { color: var(--signal); border-color: var(--signal-line); background: var(--signal-soft); }
 .acct-pool-intro { margin: 6px 0 8px; font-size: var(--fs-12); max-width: 80ch; }
 .acct-pool-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: var(--fs-12); line-height: 1.45; overflow-wrap: anywhere; }
+.acct-pool-band { display: inline-block; margin-inline-start: 6px; font-weight: 700; }
+.acct-pool-band.lv-green { color: var(--signal); }
+.acct-pool-band.lv-amber { color: var(--amber); }
+.acct-pool-band.lv-red { color: var(--red); }
 .acct-pool-k { font-weight: 600; }
 .acct-pool-list time { cursor: help; }
 .acct-pool-split-h { margin-top: 2px; }

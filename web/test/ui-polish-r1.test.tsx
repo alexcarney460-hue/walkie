@@ -164,7 +164,55 @@ test("Home's live lede counts a working agent whose person is missing from the t
   const empty = { ...attention(), asks: [], agents: [], cards: [], recommendations: [], pending: [], logins: [], count: 0 };
   const html = render(state({ agents: [worker] }), <MissionControl home />, empty);
   expect(html).toContain("1 agent working");
-  expect(html).not.toContain("Review the page");
+  expect(html).toContain("Other");
+  expect(html).toContain("Review the page");
+  const noMembers = state({ agents: [worker], team: { ...state().team!, members: [] } });
+  const withoutMembers = render(noMembers, <MissionControl home />, empty);
+  expect(withoutMembers).toContain("Review the page");
+  expect(withoutMembers).not.toContain("Nothing matches these filters");
+});
+
+test("Home shows unmatched machines and people once under Other", () => {
+  const base = { effective_state: "working", updated_at: NOW };
+  const agents = [
+    { ...base, id: "nira/missing/a", handle: "nira", node: "missing", agent: "a", hostname: "missing", status: { title: "Missing machine" } },
+    { ...base, id: "guest/known/b", handle: "guest", node: node.node_id, agent: "b", hostname: node.hostname, status: { title: "Missing person" } },
+  ] as AgentView[];
+  const html = render(state({ agents }), <MissionControl home />, { ...attention(), asks: [], agents: [], cards: [], recommendations: [], pending: [], logins: [], count: 0 });
+  expect(html).toContain("Other");
+  expect(html.match(/class="agent-title">Missing machine</g)).toHaveLength(1);
+  expect(html.match(/class="agent-title">Missing person</g)).toHaveLength(1);
+});
+
+test("Other includes an unmatched cloud agent without duplicating a known cloud agent", () => {
+  const cloud = { node: "cloud", hostname: "cloud", effective_state: "working", updated_at: NOW };
+  const agents = [
+    { ...cloud, id: "known-cloud", handle: "nira", agent: "dots-known", status: { runtime: "other", runtime_name: "dots", title: "Known cloud" } },
+    { ...cloud, id: "unknown-cloud", handle: "guest", agent: "dots-unknown", status: { runtime: "other", runtime_name: "dots", title: "Unknown cloud" } },
+  ] as AgentView[];
+  const html = render(state({ agents }), <MissionControl home />, { ...attention(), asks: [], agents: [], cards: [], recommendations: [], pending: [], logins: [], count: 0 });
+  expect(html.match(/class="agent-title">Known cloud</g)).toHaveLength(1);
+  expect(html.match(/class="agent-title">Unknown cloud</g)).toHaveLength(1);
+  expect(html).toContain("Other");
+});
+
+test("Other respects the state filter", async () => {
+  const base = { handle: "guest", node: "other", hostname: "other", updated_at: NOW };
+  const agents = [
+    { ...base, id: "one", agent: "one", effective_state: "working", status: { title: "Work item" } },
+    { ...base, id: "two", agent: "two", effective_state: "blocked", status: { title: "Blocked item" } },
+  ] as AgentView[];
+  const empty = { ...attention(), asks: [], agents: [], cards: [], recommendations: [], pending: [], logins: [], count: 0 };
+  let tree: ReturnType<typeof create> | undefined;
+  try {
+    await act(async () => { tree = create(<StaticStore state={state({ agents })}><needsModule.HomeNeedsContext.Provider value={empty}><MissionControl home /></needsModule.HomeNeedsContext.Provider></StaticStore>); });
+    const blocked = tree!.root.findAllByType("button").find((button) => String(button.props.className).includes("summary-stat tone-blocked"));
+    expect(blocked).toBeDefined();
+    await act(async () => { blocked!.props.onClick(); });
+    const output = JSON.stringify(tree!.toJSON());
+    expect(output).toContain("Blocked item");
+    expect(output).not.toContain("Work item");
+  } finally { await act(async () => { tree?.unmount(); }); }
 });
 
 test("Home live lede counts a working helper and groups it under its parent", () => {

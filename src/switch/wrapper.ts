@@ -24,7 +24,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { resolveAgentName } from "../agent/identity.ts";
 import { walkieCommand } from "../hooks/install.ts";
-import { markKey, readMarks, releaseLease, updateLease, writeLease, writeMark, writeSessionReading, type Lease } from "../accounts/leases.ts";
+import { markKey, readMarks, refusalMark, releaseLease, updateLease, writeLease, writeMark, writeSessionReading, type Lease } from "../accounts/leases.ts";
 import { DEFAULT_THRESHOLD_PCT, READING_MAX_AGE_MS, roomOf, selectOwnFirst, type Candidate, type Selection } from "../accounts/select.ts";
 import { PERSONAL_RESERVE_PCT } from "../protocol/pool-rules.ts";
 import type { AccountUsage } from "../protocol/accounts.ts";
@@ -588,7 +588,7 @@ class Session {
         const s = await this.poll(w);
         if (s.session) onSession(s.session);
         const now = this.c.clock();
-        if (s.reading && s.reading.at !== lastReadingAt) { lastReadingAt = s.reading.at; writeSessionReading(this.o.walkieHome, acct.id, s.reading, now); }
+        if (s.reading && s.reading.at !== lastReadingAt) { lastReadingAt = s.reading.at; writeSessionReading(this.o.walkieHome, acct.id, s.reading, now, this.gen); }
         if (done !== null) {
           if (headless && !this.c.stopping()) return this.afterHeadless(s, acct, done);
           return { kind: "exit", code: done };
@@ -655,7 +655,7 @@ class Session {
    */
   private markCut(acct: Candidate, s: Signals, now: number): void {
     const key = markKey(acct);
-    const gen = this.gen ? { gen: this.gen } : {};
+    const gen = this.gen !== undefined ? { gen: this.gen } : {}; // walk201 r4: a "" row's limit mark is about generation ""
     if (s.limit) {
       writeMark(this.o.walkieHome, key, { state: "exhausted", until: s.limit.until ?? now + UNKNOWN_RESET_MS, at: now, reason: s.limit.window.slice(0, 40), ...(s.limit.model ? { model: s.limit.model } : {}), ...(s.limit.until === null ? { guessed: true } : {}), ...gen }, now);
       return;
@@ -667,10 +667,14 @@ class Session {
     const event = `${key}@${s.refused.at}`;
     if (this.refusalsMarked.has(event)) return;
     this.refusalsMarked.add(event);
-    const prev = readMarks(this.o.walkieHome, now)[key];
-    const again = !!prev && prev.state === "relogin" && (prev.gen ?? null) === (this.gen ?? null) && now - prev.at < 86_400_000;
-    const strikes = again ? Math.min(10, (prev.strikes ?? 2) + 1) : 1;
-    writeMark(this.o.walkieHome, key, { state: "relogin", until: null, at: now, reason: "token_refused", strikes, ...gen }, now);
+    // Round 7: the one shared strike rule (leases.ts refusalMark): a named mark on this generation is never touched,
+    // whatever the elapsed time; a first strike counts for GENERIC_STRIKE_MS (readMarks drops an expired one).
+    // Round 8 (Codex): provenance is kept on the mark. A refusal the watcher matched in a named shape is a named refusal
+    // (durable until the credential changes); an unnamed 401 is a strike, and two of them confirm an UNNAMED mark that a
+    // later successful meter reading may clear again.
+    const mark = refusalMark(readMarks(this.o.walkieHome, now)[key], this.gen,
+      s.refused.confirmed ? { at: now, reason: "named_refusal", confirmed: true } : { at: now, reason: "token_refused", confirmed: false });
+    if (mark) writeMark(this.o.walkieHome, key, mark, now);
   }
 
   /**

@@ -29,8 +29,13 @@ export async function fetchBrowserRequest(raw: string, method: string, headers: 
       response.on("end", () => {
         const output: Record<string, string> = {};
         for (const [name, value] of Object.entries(response.headers)) {
-          if (value !== undefined && !["connection", "transfer-encoding"].includes(name))
-            output[name] = Array.isArray(value) ? value.join("\n") : value;
+          if (value !== undefined && !["connection", "transfer-encoding"].includes(name)) {
+            if (Array.isArray(value)) {
+              output[name] = name.toLowerCase() === "set-cookie" ? (value[0] ?? "") : value.join(", ");
+            } else {
+              output[name] = value;
+            }
+          }
         }
         resolveReply({ status: response.statusCode ?? 502, headers: output, body: Buffer.concat(chunks) });
       });

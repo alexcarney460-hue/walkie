@@ -37,6 +37,41 @@ function vaultOf(entries: VaultEntry[], reads: string[] = []): VaultSource {
 }
 
 describe("vault accounts in the poller", () => {
+  test("a vault Retry-After hold survives the next tick and refresh cannot poll through it", async () => {
+    const w = dir();
+    const ff = fakeFetch();
+    let now = Date.now();
+    ff.respond.set(USAGE_URLS.claude, () => new Response("{}", { status: 429, headers: { "Retry-After": "3600" } }));
+    const svc = new AccountsService(w, log, () => undefined, { home: dir(), fetch: ff.fetch, keychain: noKeychain, vault: vaultOf([entry()]), clock: () => now, tickMs: 3_600_000 });
+    await svc.tick();
+    expect(ff.calls).toEqual([USAGE_URLS.claude]);
+    expect(svc.refresh(A)).toBe("held");
+    now += 16_000;
+    await svc.tick();
+    expect(svc.refresh(A)).toBe("held");
+    expect(ff.calls).toEqual([USAGE_URLS.claude]);
+    svc.stop();
+  });
+
+  test("a vault Retry-After hold is restored after a daemon restart", async () => {
+    const w = dir();
+    const ff = fakeFetch();
+    let now = Date.now();
+    ff.respond.set(USAGE_URLS.claude, () => new Response("{}", { status: 429, headers: { "Retry-After": "3600" } }));
+    const options = { home: dir(), fetch: ff.fetch, keychain: noKeychain, vault: vaultOf([entry()]), clock: () => now, tickMs: 3_600_000 };
+    const first = new AccountsService(w, log, () => undefined, options);
+    await first.tick();
+    expect(ff.calls).toEqual([USAGE_URLS.claude]);
+    first.stop();
+
+    now += 16_000;
+    const restarted = new AccountsService(w, log, () => undefined, options);
+    await restarted.tick();
+    expect(restarted.refresh(A)).toBe("held");
+    expect(ff.calls).toEqual([USAGE_URLS.claude]);
+    restarted.stop();
+  });
+
   test("a setup-token is tried once on the usage endpoint only; 401/403 → no_usage_api for 6 h, never re-login", async () => {
     const ff = fakeFetch();
     ff.respond.set(USAGE_URLS.claude, () => new Response("{}", { status: 403 }));
@@ -106,7 +141,7 @@ describe("vault accounts in the poller", () => {
     entries = [entry({ gen: "g2" })];
     svc.syncVault();
     expect(snaps.length).toBe(published + 1);
-    expect(svc.snapshot().accounts[0]?.usage ?? null).toBeNull(); // the reading was about the old credential
+    expect(svc.snapshot().accounts[0]?.usage).toMatchObject({ state: "unknown", reason: "reading_now", windows: [] }); // the old reading was dropped
     svc.stop();
   });
 
@@ -123,7 +158,7 @@ describe("vault accounts in the poller", () => {
     const w = dir();
     const svc = new AccountsService(w, log, () => undefined, { home: dir(), fetch: fakeFetch().fetch, keychain: noKeychain, vault: vaultOf([entry()]), poll: false });
     svc.syncVault();
-    writeSessionReading(w, A, { at: Date.now(), state: "ok", reason: null, source: "session", until: null, windows: [{ kind: "session", used_pct: 61, resets_at: null, window_s: 18_000, scope: null }] });
+    writeSessionReading(w, A, { at: Date.now(), state: "ok", reason: null, source: "session", until: null, windows: [{ kind: "session", used_pct: 61, resets_at: null, window_s: 18_000, scope: null }] }, Date.now(), "g1");
     expect(svc.snapshot().accounts[0]?.usage?.windows[0]?.used_pct).toBe(61);
   });
 });
@@ -250,6 +285,29 @@ describe("pooled view (accountsView): vault badges, leases, and unknown readings
   const member = (login: string, handle: string) => [login, { login, handle, role: "member" as const }] as const;
   const ok = (at: number, used: number) => ({ at, state: "ok" as const, reason: null, source: "api" as const, until: null, windows: [{ kind: "session" as const, used_pct: used, resets_at: at + 3_600_000, window_s: 18_000, scope: null }] });
   const unknown = (at: number) => ({ at, state: "unknown" as const, reason: "no_usage_api" as const, source: "none" as const, until: null, windows: [] });
+
+  test("a newer credential's failed poll replaces an older machine's exhausted reading and clock", async () => {
+    const { accountsView } = await import("../../src/daemon/views.ts");
+    const exhausted = { at: NOW - 1_000, state: "exhausted" as const, reason: "limit_reached" as const, source: "api" as const,
+      until: NOW + 3_600_000, windows: [{ kind: "weekly" as const, used_pct: 100, resets_at: NOW + 3_600_000, window_s: 604_800, scope: null }] };
+    const failed = { at: NOW, state: "unknown" as const, reason: "http_error" as const, source: "none" as const, until: null, windows: [] };
+    const oldRow = { id: X, provider: "codex", label: "ChatGPT account", plan: "Pro", agents: [], usage: exhausted, last_seen: NOW,
+      vault: { policy: "local", gen: "aaaa", credential_at: NOW - 86_400_000 },
+      clock: [{ kind: "weekly", scope: null, window_s: 604_800, resets_at: NOW + 3_600_000, observed_at: NOW - 1_000, exhausted: true, source: "api" }] };
+    const newRow = { ...oldRow, usage: failed, vault: { policy: "local", gen: "bbbb", credential_at: NOW }, clock: [] };
+    const roster = { team: null, channels: new Map(), members: new Map([member("alex@x", "alex")]),
+      nodes: new Map([node("old", "alex@x", "old-mac"), node("new", "alex@x", "new-mac")]) };
+    for (const [first, second] of [[oldRow, newRow], [newRow, oldRow]]) {
+      const peers: Record<string, unknown> = { old: { at: NOW, accounts: [first] }, new: { at: NOW, accounts: [second] } };
+      const core = { roster, nodeId: "self-none", accounts: null } as unknown as import("../../src/daemon/core.ts").Core;
+      const sync = { peerState: (id: string) => (peers[id] ? { accounts: peers[id], skewMs: 0 } : undefined),
+        isOnline: () => true } as unknown as import("../../src/daemon/sync.ts").SyncManager;
+      const merged = accountsView(core, sync, NOW)[0]!;
+      expect(merged.usage).toEqual(failed);
+      expect(merged.clock ?? []).toEqual([]);
+      expect(merged.vault?.gen).toBe("bbbb");
+    }
+  });
 
   test("the owner's vault machine carries the badge; a teammate's wrapped session on it is listed under the owner", async () => {
     const { accountsView } = await import("../../src/daemon/views.ts");

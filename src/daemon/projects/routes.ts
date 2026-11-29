@@ -248,7 +248,7 @@ route("GET", "/v1/tasks", (c) => {
   if (q.q) {
     cards = ctx.idx.db.search(q.q, [...byChannel.keys()], 500).map((id) => ctx.idx.db.card(id)).filter((x): x is CardView => !!x);
   } else {
-    cards = [...byChannel.keys()].flatMap((ch) => ctx.idx.db.cards(ch, { ...(q.board ? { board: q.board } : {}), states, limit: 20_000 }));
+    cards = ctx.idx.db.cardsMulti([...byChannel.keys()], { ...(q.board ? { board: q.board } : {}), states, limit: 20_000 });
   }
   const handle = c.core.myHandle() ?? "";
   const roleOf = (card: CardView) => byChannel.get(card.channel)?.boards.find((b) => b.id === card.board)?.columns.find((x) => x.id === card.column)?.role;

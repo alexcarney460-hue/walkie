@@ -81,7 +81,7 @@ test("parseHash reads #/simple, and card wins over ask", () => {
   expect(parseHash("#/not-a-view").view).toBe("home");
 });
 
-test("Simple stays reachable from the palette while the rail and five phone tabs stay focused", async () => {
+test("Simple route remains available without navigation entries", async () => {
   const side = await env.mount(<StaticStore state={ready()}><Sidebar onSearch={() => {}} /></StaticStore>);
   const link = side.all("a").find((a) => a.getAttribute("href") === "#/simple");
   expect(link).toBeUndefined();
@@ -99,12 +99,12 @@ test("Simple stays reachable from the palette while the rail and five phone tabs
   await phone.unmount();
 });
 
-test("g then n is listed, and the command palette offers Simple", async () => {
-  expect(SHORTCUTS.some((s) => s.keys.join(" ") === "g n" && s.label === "Simple")).toBe(true);
+test("g then n and Simple palette entry are removed", async () => {
+  expect(SHORTCUTS.some((s) => s.keys.join(" ") === "g n")).toBe(false);
   expect(SHORTCUTS.some((s) => s.keys.join(" ") === "g h" && s.label === "Home")).toBe(true);
   expect(SHORTCUTS.some((s) => s.keys.length === 1 && ["h", "j", "k", "l"].includes(s.keys[0] ?? ""))).toBe(false);
   const page = await env.mount(<StaticStore state={ready()}><CommandPalette onClose={() => {}} /></StaticStore>);
   await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-  expect(page.text()).toContain("Plain-language board");
+  expect(page.text()).not.toContain("Plain-language board");
   await page.unmount();
 });

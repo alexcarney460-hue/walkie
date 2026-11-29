@@ -62,7 +62,10 @@ afterAll(async () => { await c.close(); });
 test("alex's accounts are recorded, polled and shown pooled on kira's daemon", async () => {
   const mine = await waitFor(async () => {
     const list = (await alex.client().accounts()).accounts;
-    return list.length === 3 && list.find((a) => a.provider === "claude")?.usage?.state === "ok" && list.find((a) => a.provider === "codex")?.usage ? list : null;
+    return list.length === 3 && ["claude", "codex"].every((p) => {
+      const usage = list.find((a) => a.provider === p)?.usage;
+      return usage?.source === "api" && usage.state === "ok" && usage.windows.length > 0;
+    }) ? list : null;
   }, { what: "alex's accounts with usage" });
   const claude = mine.find((a) => a.provider === "claude")!;
   expect(claude).toMatchObject({ label: "de***@ex***.test", plan: "Max 20x", owners: ["alex"] });
@@ -79,7 +82,10 @@ test("alex's accounts are recorded, polled and shown pooled on kira's daemon", a
 
   const seen = await waitFor(async () => {
     const list = (await kira.client().accounts()).accounts;
-    return list.length === 3 && list.every((a) => a.usage) ? list : null;
+    return list.length === 3 && list.every((a) => a.usage) && ["claude", "codex"].every((p) => {
+      const usage = list.find((a) => a.provider === p)?.usage;
+      return usage?.source === "api" && usage.state === "ok" && usage.windows.length > 0;
+    }) ? list : null;
   }, { what: "alex's accounts on kira" });
   const onKira = seen.find((a) => a.provider === "claude")!;
   expect(onKira.owners).toEqual(["alex"]);

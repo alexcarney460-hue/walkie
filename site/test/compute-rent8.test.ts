@@ -65,11 +65,12 @@ test('same-login authority moves enroll compute and bind the license in both dir
 
 test('delayed watchdog deletion refunds minutes already billed after deletion, once', async () => {
   const w = C.world();
+  const started = Date.now() - 4 * 60_000;
+  w.clock.now = started;
+  await w.store.tx((tx: any) => tx.setControl('last_tick', started));
   const t = C.mkTeam('rent8-deletion');
   const live = await C.runningRental(w, t.f, t.team, t.genesis);
-  await w.store.tx((tx: any) => tx.updateRental(live.rid, { instance_id: '7' }));
-  const started = Date.now() - 4 * 60_000;
-  await w.store.tx((tx: any) => tx.updateRental(live.rid, { started_at: started }));
+  await w.store.tx((tx: any) => tx.updateRental(live.rid, { instance_id: '7', started_at: started }));
   const deletedAt = started + 90_000;
   w.clock.now = started + 4 * 60_000;
   await w.store.tx(async (tx: any) => {

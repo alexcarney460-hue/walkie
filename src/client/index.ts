@@ -27,6 +27,10 @@ import type { ConnectionView, InstallView, PoolLocalView, PoolModelsView, Prepar
 import type { MobileStatus, PairView } from "../daemon/mobile/manager.ts";
 import type { AddMachine } from "../protocol/add-machine.ts";
 import type { CreditBlock, LocalComputeState, LocalRentReq, Quotes, RentalView, RentResult } from "../protocol/compute.ts";
+import type {
+  GoogleComputeState, GoogleVmAdoptReq, GoogleVmAdoptRes, GoogleVmExecReq, GoogleVmExecRes,
+  GoogleVmKeepAliveReq, GoogleVmKeepAliveRes, GoogleVmStartReq, GoogleVmStartRes, GoogleVmStopReq, GoogleVmStopRes,
+} from "../protocol/google-compute.ts";
 import type { DisputeView } from "../protocol/projects/dispute.ts";
 import type { FleetLinkMinted, FleetLinkView, FleetLinksView } from "../protocol/fleet-link.ts";
 import type { BoardView, CardDetail, CardView, ProjectsPayload, ProjectView, TimelineEntry } from "../protocol/projects/schema.ts";
@@ -125,22 +129,28 @@ export class WalkieClient {
   }
 
   async request<T>(method: string, path: string, body?: unknown, timeoutMs = this.timeoutMs, timeoutMessage?: string): Promise<T> {
-    let res: Response;
+    let res: Response | undefined;
+    let text: string;
+    const signal = AbortSignal.timeout(timeoutMs);
     try {
       res = await fetch(`http://walkie${path}`, {
         method,
         unix: this.socket,
         headers: this.headers(body === undefined ? {} : { "Content-Type": "application/json" }),
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
       } as RequestInit);
+      text = await res.text();
     } catch (err) {
-      // A connect failure is still "daemon not reachable". A caller that passes timeoutMessage (offboard apply)
-      // is told that a wait that ran out does not mean the daemon is down.
-      if (timeoutMessage && isClientTimeout(err)) throw new WalkieError("timeout", timeoutMessage, 0);
+      if (isClientTimeout(err) || (signal.aborted && isClientTimeout(signal.reason))) {
+        const message = timeoutMessage ?? (method === "GET"
+          ? "daemon request timed out; the daemon may be busy"
+          : "daemon request timed out; the outcome may be unknown, so check before retrying");
+        throw new WalkieError("timeout", message, 0);
+      }
+      if (res) throw err;
       throw new WalkieError("daemon_unreachable", `walkie daemon not reachable at ${this.socket} (run: walkie daemon start)`, 0);
     }
-    const text = await res.text();
     const data = text ? JSON.parse(text) : {};
     if (!res.ok) {
       const e = data?.error ?? {};
@@ -358,7 +368,7 @@ export class WalkieClient {
   }
   // ---- projects (WALKIE-PROJECTS-1) ----
   projects(all = false) { return this.request<ProjectsPayload>("GET", `/v1/projects${all ? "?all=1" : ""}`); }
-  createProject(body: Record<string, unknown>) { return this.request<{ project: ProjectView }>("POST", "/v1/projects", body, Math.max(this.timeoutMs, 30_000)); }
+  createProject(body: Record<string, unknown>) { return this.request<{ project: ProjectView }>("POST", "/v1/projects", body, Math.max(this.timeoutMs, 30_000), "project creation timed out; the daemon may be waiting for the roster authority. The project may have been created; check before retrying"); }
   project(channel: string, q: { board?: string; deleted?: boolean } = {}) {
     const qs = new URLSearchParams({ ...(q.board ? { board: q.board } : {}), ...(q.deleted ? { deleted: "1" } : {}) }).toString();
     return this.request<{ project: ProjectView; cards: CardView[]; timeline: TimelineEntry[] }>("GET", `/v1/projects/${encodeURIComponent(channel)}${qs ? `?${qs}` : ""}`);
@@ -520,6 +530,14 @@ export class WalkieClient {
     return this.request<{ stopped: number; rentals: RentalView[] }>("POST", "/v1/compute/stop", b, Math.max(this.timeoutMs, 45_000));
   }
   computeCredit(block: CreditBlock, account_id?: string) { return this.request<{ url: string }>("POST", "/v1/compute/credit", { block, ...(account_id ? { account_id } : {}) }, Math.max(this.timeoutMs, 25_000)); }
+
+  // ---- Google account bundled compute (Colab CCUs & GPU/TPU VMs) ----
+  googleComputeState() { return this.request<GoogleComputeState>("GET", "/v1/compute/google/state", undefined, Math.max(this.timeoutMs, 30_000)); }
+  googleComputeStart(b: GoogleVmStartReq) { return this.request<GoogleVmStartRes>("POST", "/v1/compute/google/start", b, Math.max(this.timeoutMs, 90_000)); }
+  googleComputeStop(b: GoogleVmStopReq) { return this.request<GoogleVmStopRes>("POST", "/v1/compute/google/stop", b, Math.max(this.timeoutMs, 45_000)); }
+  googleComputeAdopt(b: GoogleVmAdoptReq) { return this.request<GoogleVmAdoptRes>("POST", "/v1/compute/google/adopt", b, Math.max(this.timeoutMs, 30_000)); }
+  googleComputeKeepAlive(b: GoogleVmKeepAliveReq) { return this.request<GoogleVmKeepAliveRes>("POST", "/v1/compute/google/keepalive", b, Math.max(this.timeoutMs, 30_000)); }
+  googleComputeExec(b: GoogleVmExecReq) { return this.request<GoogleVmExecRes>("POST", "/v1/compute/google/exec", b, Math.max(this.timeoutMs, ((b.timeout_s ?? 60) + 30) * 1000)); }
 
   // ---- remote seats (PROTOCOL §11) ----
   seats(seat?: string) { return this.request<SeatsView>("GET", `/v1/seats${seat ? `?seat=${encodeURIComponent(seat)}` : ""}`); }

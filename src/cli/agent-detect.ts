@@ -42,7 +42,7 @@ export const AGENT_ENV_MARKERS = [
  * hosts a person's terminals too, so Windsurf and editors are not on this list.
  */
 export const AGENT_PROCESSES: ReadonlySet<string> = new Set([
-  "claude", "codex", "kimi", "kimi-code", "cursor-agent", "gemini", "aider", "opencode", "goose", "amp", "crush", "qwen", "copilot",
+  "claude", "codex", "kimi", "kimi-code", "cursor-agent", "gemini", "agy", "aider", "opencode", "goose", "amp", "crush", "qwen", "copilot",
   "cline", "hermes",
 ]);
 

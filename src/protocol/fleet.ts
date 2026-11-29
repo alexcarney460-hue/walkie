@@ -3,7 +3,7 @@
 // which machine lends a pooled login, and a suggested split of seats over the logins. Pure: built from the pooled
 // accounts view (`GET /v1/accounts`). Only numbers, enums, masked labels and handles — never credential material.
 // No zod, no node: the dashboard bundle imports it too.
-import { clockAvailability, displayState, UNKNOWN_MS, usageUntil } from "./accounts-format.ts";
+import { clockAvailability, displayState, STALE_MS, UNKNOWN_MS, usageUntil } from "./accounts-format.ts";
 import type { AccountView, ResetClock } from "./accounts.ts";
 import { lendsAs, PERSONAL_RESERVE_PCT, type TeamPolicy } from "./pool-rules.ts";
 
@@ -37,6 +37,78 @@ export interface FleetUse { key: string; label: string; provider: AccountView["p
 
 export interface Fleet { machines: FleetMachine[]; using_now: FleetUse[] }
 
+/** Order distinct vault credentials only when both peers report their creation time. */
+export function credentialOrder(a: Pick<AccountView["machines"][number], "vault" | "fingerprint"> | undefined,
+  b: Pick<AccountView["machines"][number], "vault" | "fingerprint"> | undefined): number {
+  const aGeneration = a?.vault?.gen ?? a?.fingerprint;
+  const bGeneration = b?.vault?.gen ?? b?.fingerprint;
+  const aAt = a?.vault?.credential_at;
+  const bAt = b?.vault?.credential_at;
+  return aGeneration && bGeneration && aGeneration !== bGeneration && aAt !== undefined && bAt !== undefined
+    ? Math.sign(aAt - bAt) : 0;
+}
+
+/** A credential wins only when its order is known or this node holds it. */
+export function credentialAuthority(machines: readonly Pick<AccountView["machines"][number], "vault" | "fingerprint" | "self">[]): string | "ambiguous" | null {
+  const generation = (m: typeof machines[number]) => m.vault?.gen ?? m.fingerprint;
+  const known = machines.filter((m) => !!generation(m));
+  const gens = new Set(known.map((m) => generation(m)));
+  if (gens.size === 0) return null;
+  if (gens.size === 1) return generation(known[0] as typeof machines[number]) as string;
+  if (known.every((m) => m.vault?.credential_at !== undefined)) {
+    const sorted = [...known].sort((a, b) => (b.vault?.credential_at ?? 0) - (a.vault?.credential_at ?? 0));
+    if (sorted[0]?.vault?.credential_at !== sorted[1]?.vault?.credential_at) return generation(sorted[0] as typeof machines[number]) as string;
+  }
+  const local = new Set(known.filter((m) => m.self).map((m) => generation(m)));
+  return local.size === 1 ? [...local][0] as string : "ambiguous";
+}
+
+/** Display-only grouping across members. Scheduling still uses owner-scoped AccountViews. */
+export function mergeFleetAccounts(list: readonly AccountView[], now = Date.now()): AccountView[] {
+  const byId = new Map<string, AccountView>();
+  const score = (a: AccountView) => {
+    const u = a.usage;
+    if (u && (u.state === "ok" || u.state === "exhausted") && (u.windows.length || u.state === "exhausted") && (now - u.at <= UNKNOWN_MS || u.check_reason === "rate_limited" || (u.state === "exhausted" && (usageUntil(u) ?? u.at + 60 * 60_000) > now))) return now - u.at <= STALE_MS ? 3 : 2;
+    return u?.state === "relogin" && now - u.at <= 30 * 60_000 ? 2 : 0;
+  };
+  const generic = (label: string) => / account(?: · pooled)?$/.test(label) && !label.includes("@");
+  for (const a of list) {
+    const key = `${a.provider}:${a.id}`;
+    const prev = byId.get(key);
+    if (!prev) { byId.set(key, { ...a, machines: [...a.machines], owners: [...a.owners] }); continue; }
+    const selected = (v: AccountView) => v.machines.find((m) => m.node_id === v.usage_node_id)
+      ?? v.machines.find((m) => m.hostname === v.usage_host);
+    const generation = (v: AccountView) => { const m = selected(v); return m?.vault?.gen ?? m?.fingerprint; };
+    const changed = generation(a) !== generation(prev);
+    const order = credentialOrder(selected(a), selected(prev));
+    const newer = order !== 0 ? order > 0 : changed ? (!!generation(a) && !generation(prev)) || (!!selected(a)?.self && !selected(prev)?.self)
+      : score(a) > score(prev) || (score(a) === score(prev) && (a.usage?.at ?? -1) > (prev.usage?.at ?? -1));
+    const clocks = [...(prev.clock ?? []), ...(a.clock ?? [])];
+    const clock = [...new Map(clocks.sort((x, y) => x.observed_at - y.observed_at).map((c) => [`${c.kind}|${c.scope ?? ""}`, c])).values()];
+    const owners = [...new Set([...prev.owners, ...a.owners])];
+    byId.set(key, {
+      ...prev,
+      label: generic(prev.label) && !generic(a.label) ? a.label : prev.label,
+      plan: prev.plan ?? a.plan,
+      owners,
+      claimed_by: [...new Set([...prev.claimed_by, ...a.claimed_by])].filter((h) => !owners.includes(h)),
+      machines: [...prev.machines, ...a.machines.filter((m) => !prev.machines.some((p) => p.node_id === m.node_id))],
+      usage: newer ? a.usage : prev.usage,
+      usage_host: newer ? a.usage_host : prev.usage_host,
+      usage_node_id: newer ? a.usage_node_id : prev.usage_node_id,
+      last_seen: Math.max(prev.last_seen, a.last_seen),
+      vault: order !== 0 || changed ? (newer ? a.vault ?? null : prev.vault ?? null) : prev.vault ?? a.vault,
+      leases: [...(prev.leases ?? []), ...(a.leases ?? [])],
+      clock: order !== 0 || changed ? (newer ? a.clock ?? [] : prev.clock ?? []) : clock,
+    });
+  }
+  return [...byId.values()].map((v) => {
+    const authority = credentialAuthority(v.machines);
+    if (authority !== "ambiguous") return v;
+    return { ...v, usage: null, usage_host: null, usage_node_id: null, clock: [], vault: null };
+  }).sort((a, b) => a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+}
+
 function windowsOf(m: AccountView["machines"][number], clock: readonly ResetClock[] | undefined): FleetWindow[] {
   const u = m.usage;
   const out: FleetWindow[] = (u?.windows ?? []).map((w) => ({
@@ -52,7 +124,7 @@ function windowsOf(m: AccountView["machines"][number], clock: readonly ResetCloc
 
 /** The lender of an account: its online vault holder with the newest home_at (null: none online). */
 export function lenderOf(a: AccountView, team: TeamPolicy): string | null {
-  const holders = a.machines.filter((m) => m.vault && m.online && lendsAs(m.vault, team) !== "local")
+  const holders = a.machines.filter((m) => m.vault && m.vault.renew_failed !== true && m.online && lendsAs(m.vault, team) !== "local")
     .sort((x, y) => (y.vault?.home_at ?? 0) - (x.vault?.home_at ?? 0));
   return holders[0]?.node_id ?? null;
 }

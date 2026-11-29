@@ -2,7 +2,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseClaudeUsage } from "../../src/accounts/adapters/claude.ts";
+import { claudeFingerprint, parseClaudeUsage } from "../../src/accounts/adapters/claude.ts";
 import { parseGrokLog } from "../../src/accounts/adapters/grok.ts";
 import { parseKimiUsage } from "../../src/accounts/adapters/kimi.ts";
 import { parseCodexUsage } from "../../src/accounts/adapters/codex.ts";
@@ -195,8 +195,8 @@ describe("the daemon remembers reset times (persisted, restored, never erased by
     clock += 10 * MIN;
     await svc.tick();
     const after = svc.snapshot().accounts.find((a) => a.provider === "claude")!;
-    expect(after.usage?.reason).toBe("keychain_unavailable");
-    expect(after.usage?.windows).toEqual([]);
+    expect(after.usage?.check_reason).toBe("keychain_unavailable");
+    expect(after.usage?.windows).toEqual(first.usage?.windows); // a failed check does not erase the last measured reading
     expect(after.clock).toEqual(first.clock); // remembered
     svc.stop();
     const file = readFileSync(join(wh, "accounts.json"), "utf8");
@@ -237,7 +237,9 @@ describe("the daemon remembers reset times (persisted, restored, never erased by
     const svc = new AccountsService(wh, silent, () => undefined, { home, fetch: f.fetch, keychain: noKeychain, clock: () => NOW, poll: false });
     svc.observe([{ agent: "cc-1", runtime: "claude-code" }]);
     const id = svc.snapshot().accounts[0]!.id;
-    writeMark(wh, id, { state: "exhausted", until: NOW + 2 * H + 14 * MIN, at: NOW - MIN, reason: "five_hour" }, NOW);
+    // WALK-201 (BRIEF-R5 item 4, BRIEF-R6 §3 C3): a direct Claude login has a credential generation (its digest) and a mark binds to it.
+    const gen = claudeFingerprint({ provider: "claude", dir: join(home, ".claude"), isDefault: true }, id)!;
+    writeMark(wh, id, { state: "exhausted", until: NOW + 2 * H + 14 * MIN, at: NOW - MIN, reason: "five_hour", gen }, NOW);
     await svc.tick();
     expect(f.calls).toEqual([]);
     const c = svc.snapshot().accounts[0]!.clock!;
@@ -287,14 +289,18 @@ describe("the team view: shared per owner, newest report per window", () => {
   });
 });
 
+// These formatters use the viewer's own timezone by default. Exact clock assertions pass the zone explicitly (the
+// formatters take `timeZone` for tests): Bun does not reliably switch the default zone when process.env.TZ changes at
+// runtime, so a zone cannot be pinned in a shared test process (WALK-201 round 12).
 describe("the countdown and 'should be available again'", () => {
-  test("rows count down on their own as time passes; unknown stays unknown", () => {
+  for (const [tz, time] of [["UTC", "10:14 PM"], ["America/Los_Angeles", "3:14 PM"]] as const)
+  test(`rows count down on their own as time passes; unknown stays unknown (${tz})`, () => {
     const clock = [entry(), entry({ kind: "weekly", window_s: 604_800, resets_at: null })];
-    expect(clockRows(clock, NOW).map((r) => [r.label, clockText(r, NOW)])).toEqual([["5-hour", "resets in 2h 14m"], ["Weekly", "reset time not reported"]]);
+    expect(clockRows(clock, NOW).map((r) => [r.label, clockText(r, NOW, tz)])).toEqual([["5-hour", `resets in 2h 14m · ${time}`], ["Weekly", "reset time not reported"]]);
     const later = NOW + 2 * H;
-    expect(clockText(clockRows(clock, later)[0]!, later)).toBe("resets in 14m");
+    expect(clockText(clockRows(clock, later)[0]!, later, tz)).toBe(`resets in 14m · ${time}`);
     const past = NOW + 3 * H;
-    expect(clockText(clockRows(clock, past)[0]!, past)).toBe("reset passed, not yet confirmed");
+    expect(clockText(clockRows(clock, past)[0]!, past, tz)).toBe(`should be full again · reset ${time} · not re-read yet`);
   });
 
   test("an exhausted limit counts down, then reads 'should be available again' until a real reading", () => {
@@ -329,9 +335,9 @@ describe("walkie accounts prints the countdown", () => {
       usage: { at: NOW - 3 * H, state: "unknown", reason: "keychain_unavailable", source: "none", windows: [], until: null },
       clock: [entry(), entry({ kind: "weekly", window_s: 604_800, resets_at: NOW + 3 * 86_400_000 + 4 * H })],
     })], NOW, "UTC"));
-    expect(out).toContain("usage unknown — Keychain did not answer without a prompt");
-    expect(out).toMatch(/5-hour\s+resets in 2h 14m \(10:14 PM\)/);
-    expect(out).toMatch(/Weekly\s+resets in 3d 4h \(Thu 12:00 AM\)/);
+    expect(out).toContain("usage unknown — not read since 5:00 PM");
+    expect(out).toMatch(/5-hour\s+resets in 2h 14m · 10:14 PM/);
+    expect(out).toMatch(/Weekly\s+resets in 3d 4h · Thu 12:00 AM/);
   });
 
   test("a limit whose reset passed: 'should be available again (not yet confirmed)'", () => {
@@ -340,12 +346,12 @@ describe("walkie accounts prints the countdown", () => {
       clock: [entry({ exhausted: true, observed_at: NOW - 13 * H, resets_at: NOW - 12 * H })],
     })], NOW, "UTC"));
     expect(out).toContain(`${AVAILABLE_UNCONFIRMED} — the limit reset at 8:00 AM; no reading since`);
-    expect(out).toMatch(/5-hour\s+reset passed, not yet confirmed \(8:00 AM\)/);
+    expect(out).toMatch(/5-hour\s+should be full again · reset 8:00 AM · not re-read yet/);
   });
 
   test("a live reading: bars keep their countdown and add the local time", () => {
     const usage: AccountUsage = { at: NOW - MIN, state: "ok", reason: null, source: "api", until: null, windows: [{ kind: "session", used_pct: 40, resets_at: NOW + 2 * H + 14 * MIN, window_s: 18_000, scope: null }] };
-    expect(plain(renderAccounts([base({ usage, clock: clockFromReading(usage) })], NOW, "UTC"))).toContain("60%  ↻ 2h 14m (10:14 PM)");
+    expect(plain(renderAccounts([base({ usage, clock: clockFromReading(usage) })], NOW, "UTC"))).toContain("60% left resets in 2h 14m · 10:14 PM");
   });
 
   test("absTime: today, this week, later", () => {
@@ -397,7 +403,8 @@ describe("unknown means unknown everywhere: a placeholder reset is never shown o
     const svc = new AccountsService(wh, silent, () => undefined, { home, fetch: fakeFetch().fetch, keychain: noKeychain, clock: () => NOW, poll: false });
     svc.observe([{ agent: "cc-1", runtime: "claude-code" }]);
     const id = svc.snapshot().accounts[0]!.id;
-    writeMark(wh, id, { state: "exhausted", until: NOW + UNKNOWN_RESET_MS - MIN, at: NOW - MIN, reason: "usage", guessed: true }, NOW);
+    const gen = claudeFingerprint({ provider: "claude", dir: join(home, ".claude"), isDefault: true }, id)!; // WALK-201 C3 / BRIEF-R5 item 4
+    writeMark(wh, id, { state: "exhausted", until: NOW + UNKNOWN_RESET_MS - MIN, at: NOW - MIN, reason: "usage", guessed: true, gen }, NOW);
     expect(svc.snapshot().accounts[0]!.usage).toMatchObject({ state: "exhausted", until: null });
     svc.stop();
   });
@@ -420,13 +427,14 @@ describe("pre.7 RC delta: the hold, the limit's own reset, provenance, the skew 
     expect(plain(renderAccounts([view(u)], NOW + 30 * MIN, "UTC"))).toContain("exhausted · reset time not reported");
   });
 
-  test("the limit's unknown reset is not taken from another window: each window keeps its own countdown", () => {
+  for (const [tz, time] of [["UTC", "10:00 PM"], ["America/Los_Angeles", "3:00 PM"]] as const)
+  test(`the limit's unknown reset is not taken from another window: each window keeps its own countdown (${tz})`, () => {
     const five = { kind: "session" as const, used_pct: 20, resets_at: NOW + 2 * H, window_s: 18_000, scope: null };
     const u: AccountUsage = { at: NOW, state: "exhausted", reason: "limit_reached", source: "session", windows: [five], until: null };
-    expect(usageLine(view(u), NOW)).toBe("exhausted · reset time not reported · 5-hour 80% left (resets in 2h 00m)");
+    expect(usageLine(view(u), NOW, tz)).toBe(`exhausted · reset time not reported · 5-hour 80% left (resets in 2h 00m · ${time})`);
     // A window that is itself at 100 % IS the limit: its reset is the limit's.
     const full = { ...u, windows: [{ ...five, used_pct: 100 }] };
-    expect(usageLine(view(full), NOW)).toBe("exhausted · resets in 2h 00m · 5-hour 0% left (resets in 2h 00m)");
+    expect(usageLine(view(full), NOW, tz)).toBe(`exhausted · resets in 2h 00m · 5-hour 0% left (resets in 2h 00m · ${time})`);
   });
 
   test("provenance: Grok's genuine 'try again in 60 minutes' is a reset; only legacy data without provenance is guessed", () => {

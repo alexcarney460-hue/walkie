@@ -87,13 +87,13 @@ export function activeLeases(walkieHome: string, alive: (pid: number) => boolean
 
 export const Mark = z.object({
   state: z.enum(["exhausted", "relogin"]),
-  /** When it lifts (exhausted: the reset the provider named); null = until a new reading says otherwise (8 days max). */
+  /** When it lifts (exhausted: the reset the provider named); null = until a later valid reading or credential change. */
   until: z.number().int().nullable(),
   at: z.number().int(),
   /** Which window hit its limit ("five_hour", "seven_day", …) or why the token was refused. */
   reason: z.string().max(40),
   /** The credential generation it is about (round 1, Codex 9): a replaced credential's marks no longer apply. */
-  gen: z.string().max(40).optional(),
+  gen: z.string().max(64).optional(),
   /** A limit of one model only ("You've reached your Fable limit", round 5): the account stays usable for others. */
   model: z.string().regex(/^[A-Za-z0-9._-]{1,40}$/).optional(),
   /**
@@ -116,6 +116,42 @@ export function markKey(a: { id: string; own: boolean; owner: string | null }): 
 
 /** How long a reading must postdate a limit mark before it can lift it (round 5, Opus 5: hysteresis). */
 export const MARK_HYSTERESIS_MS = 10 * 60_000;
+/**
+ * WALK-201 rounds 6–7: ONE strike rule for every path (meter, watcher, wrapper / session log). A first unconfirmed
+ * refusal (strikes:1, whatever its reason code) is a strike only for this long; a second refusal inside the window
+ * confirms "needs re-login", one after it starts over at one strike, so refusals days apart never add up. An expired
+ * strike is left out of every read and dropped from account-marks.json by the next mark write.
+ */
+export const GENERIC_STRIKE_MS = 30 * 60_000;
+
+/** A first (unconfirmed) strike past GENERIC_STRIKE_MS; a confirmed mark (strikes ≥ 2) keeps its generation. */
+export function firstStrikeExpired(m: Mark, now: number): boolean {
+  return m.state === "relogin" && (m.strikes ?? 2) < 2 && now - m.at >= GENERIC_STRIKE_MS;
+}
+
+/**
+ * The mark one refusal leaves, given the mark already on the account (`prev`, as readMarks returns it: an expired first
+ * strike is already gone) and the credential generation it is about. Shared by the meter poll, the wrapper and the
+ * session-log path (round 7) so none can drift:
+ *   · a named (provider-authored) refusal is durable: `named_refusal`, confirmed, whatever was there;
+ *   · a `named_refusal` already on this generation is never touched by any later refusal (null: leave it alone),
+ *     whatever the elapsed time; only a credential change or vault removal lifts it;
+ *   · a confirmed refusal (the watcher matched the named shape, a session's own "login expired") confirms at once;
+ *   · otherwise: no applicable mark → one strike; an unconfirmed strike inside its window → confirmed (two strikes);
+ *     an already confirmed mark → one more strike (kept confirmed, its reason kept).
+ */
+export function refusalMark(prev: Mark | undefined, gen: string | undefined,
+  r: { at: number; reason: "named_refusal" | "generic_401" | "token_refused"; confirmed: boolean }): Mark | null {
+  const applies = markApplies(prev, gen) && prev.state === "relogin";
+  if (applies && prev.reason === "named_refusal") return null;
+  // walk201 r3: "" is a real generation (a vault row from before generations, vault.ts:119), kept like any other.
+  const base = { state: "relogin" as const, until: null, at: r.at, ...(gen !== undefined ? { gen } : {}) };
+  if (r.reason === "named_refusal") return { ...base, reason: "named_refusal", strikes: 2 };
+  if (r.confirmed) return { ...base, reason: r.reason, strikes: 2 };
+  if (!applies) return { ...base, reason: r.reason, strikes: 1 };
+  if ((prev.strikes ?? 2) >= 2) return { ...base, reason: prev.reason, strikes: Math.min(10, (prev.strikes ?? 2) + 1) };
+  return { ...base, reason: r.reason, strikes: 2 };
+}
 
 function marksPath(walkieHome: string): string {
   return join(walkieHome, "account-marks.json");
@@ -127,7 +163,13 @@ export function readMarks(walkieHome: string, now = Date.now()): Record<string, 
   try {
     const p = Marks.safeParse(JSON.parse(readFileSync(path, "utf8")));
     if (!p.success) return {};
-    return Object.fromEntries(Object.entries(p.data.marks).filter(([, m]) => (m.until ?? m.at + MARK_MAX_MS) > now && now - m.at < MARK_MAX_MS));
+    // A versioned re-login mark lasts until its credential changes. An UNVERSIONED named refusal (written while the
+    // login file was unreadable) cannot be tied to a credential, so it is bounded by MARK_MAX_MS (round 7) and the
+    // service drops it once the login reads with a digest newer than the mark.
+    return Object.fromEntries(Object.entries(p.data.marks).filter(([, m]) =>
+      !firstStrikeExpired(m, now)
+      && ((m.state === "relogin" && m.gen !== undefined)
+      || ((m.until ?? m.at + MARK_MAX_MS) > now && now - m.at < MARK_MAX_MS))));
   } catch {
     return {};
   }
@@ -176,29 +218,56 @@ export function writeMark(walkieHome: string, account: string, mark: Mark | null
  * rate limits into the session after every turn). A vault Codex home shares sessions/ with the user's own login, so
  * the poller cannot read these passively; the wrapper records them here for the selector and the daemon.
  */
-const SessionReadings = z.object({ v: z.literal(1), readings: z.record(z.string().regex(/^[0-9a-f]{24}$/), AccountUsage) });
+const SessionValue = z.union([AccountUsage, z.object({ usage: AccountUsage, gen: z.string().max(64).optional() })]);
+// walk201 r4: `<id>:` (an empty generation) is the key of a vault row from before generations, apart from a bare `<id>`.
+const SessionReadings = z.object({ v: z.literal(1), readings: z.record(z.string().regex(/^[0-9a-f]{24}(?::[A-Za-z0-9_-]{0,64})?$/), SessionValue) });
 const READING_KEEP_MS = 8 * 86_400_000;
 
 function readingsPath(walkieHome: string): string {
   return join(walkieHome, "session-readings.json");
 }
 
-export function readSessionReadings(walkieHome: string, now = Date.now()): Record<string, AccountUsage> {
+function storedSessionReadings(walkieHome: string): Record<string, z.infer<typeof SessionValue>> {
   const path = readingsPath(walkieHome);
   if (!existsSync(path)) return {};
   try {
     const p = SessionReadings.safeParse(JSON.parse(readFileSync(path, "utf8")));
-    return p.success ? Object.fromEntries(Object.entries(p.data.readings).filter(([, r]) => now - r.at < READING_KEEP_MS)) : {};
+    return p.success ? p.data.readings : {};
   } catch {
     return {};
   }
 }
 
-export function writeSessionReading(walkieHome: string, account: string, reading: AccountUsage, now = Date.now()): void {
+export function readSessionReadings(walkieHome: string, now = Date.now(), expected?: Record<string, string | undefined>): Record<string, AccountUsage> {
+  const chosen = new Map<string, AccountUsage>();
+  for (const [key, value] of Object.entries(storedSessionReadings(walkieHome))) {
+    const id = key.slice(0, 24);
+    const usage = "usage" in value ? value.usage : value;
+    const gen = "usage" in value ? value.gen : key.length > 24 ? key.slice(25) : undefined;
+    if (now - usage.at >= READING_KEEP_MS || (expected && Object.hasOwn(expected, id) && gen !== expected[id])) continue;
+    if (usage.at > (chosen.get(id)?.at ?? -Infinity)) chosen.set(id, usage);
+  }
+  return Object.fromEntries(chosen);
+}
+
+export function writeSessionReading(walkieHome: string, account: string, reading: AccountUsage, now = Date.now(), gen?: string): void {
   const r = AccountUsage.safeParse(reading);
   if (!r.success) return;
   privateDir(walkieHome);
-  const cur = readSessionReadings(walkieHome, now);
-  if (cur[account] && cur[account].at >= r.data.at) return;
-  writeJson(readingsPath(walkieHome), { v: 1, readings: { ...cur, [account]: r.data } });
+  // walk201 r5: a write drops readings READING_KEEP_MS old under every key form (the read rule), as 6fa9c61e did.
+  const cur = Object.fromEntries(Object.entries(storedSessionReadings(walkieHome)).filter(([, v]) => now - ("usage" in v ? v.usage.at : v.at) < READING_KEEP_MS));
+  // walk201 r4: "" is a real generation (vault.ts:119) on this path too, kept like any other (as refusalMark keeps it).
+  const key = gen !== undefined ? `${account}:${gen}` : account;
+  const existing = cur[key];
+  const existingAt = existing ? "usage" in existing ? existing.usage.at : existing.at : -Infinity;
+  if (existingAt >= r.data.at) return;
+  writeJson(readingsPath(walkieHome), { v: 1, readings: { ...cur, [key]: { usage: r.data, ...(gen !== undefined ? { gen } : {}) } } });
+}
+
+/** A replaced credential must not inherit a wrapped session's reading for the old generation. */
+export function clearSessionReading(walkieHome: string, account: string, now = Date.now()): void {
+  const cur = storedSessionReadings(walkieHome);
+  const rest = Object.fromEntries(Object.entries(cur).filter(([key]) => key !== account && !key.startsWith(`${account}:`)));
+  if (Object.keys(rest).length === Object.keys(cur).length) return;
+  writeJson(readingsPath(walkieHome), { v: 1, readings: rest });
 }

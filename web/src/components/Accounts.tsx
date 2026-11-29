@@ -6,8 +6,8 @@ import type { CSSProperties } from "react";
 import type { AccountView, AccountWindow, AgentView } from "../api/types.ts";
 import type { ResetClock } from "../../../src/protocol/accounts.ts";
 import {
-  absTime, clockAvailability, clockFor, clockRows, displayState, fullTime, initials as handleInitials, leftPct, mainWindows, meterLevel,
-  PROVIDER_MONOGRAM, PROVIDER_NAME, reasonText, reloginStep, resetText, usageLine, usageUntil, windowLabel, windowResetAt, type Availability,
+  absTime, checkText, clockAvailability, clockFor, clockRows, computeLine, displayState, fullTime, initials as handleInitials, knownLeftPct, mainWindows, meterLevel, meterlessWaiting,
+  PROVIDER_MONOGRAM, PROVIDER_NAME, reloginStep, resetText, resetWhen, STALE_MS, usageLine, usageUntil, windowLabel, windowResetAt, windowResetWhen, windowReason, type Availability,
   type DisplayState,
 } from "../../../src/protocol/accounts-format.ts";
 import { hueFor } from "../lib/format.ts";
@@ -41,19 +41,25 @@ export function effectiveAccountState(account: AccountView, now: number): BadgeS
 function ResetAt({ at, now, text }: { at: number; now: number; text?: string }) {
   return (
     <time dateTime={new Date(at).toISOString()} title={`${fullTime(at)}${at > now ? "" : " (passed)"}`}>
-      {text ?? (at > now ? resetText(at, now) : `reset passed at ${absTime(at, now)}, not yet confirmed`)}
+      {text ?? resetWhen(at, now)}
     </time>
   );
 }
 
 /**
- * The account an agent uses, by machine and agent name, with THAT machine's reading (ACCOUNTS-FIX-1, Codex 3): the
- * chip never shows a reading another machine reported.
+ * The account an agent uses, by machine and agent name. Keep machine-local login failures on its chip. A newer
+ * measured reading from the same owner's machine can replace an older measurement or rate-limited reading.
  */
 export function accountForAgent(accounts: readonly AccountView[], agent: Pick<AgentView, "node" | "agent">): AccountView | undefined {
   for (const a of accounts) {
     const m = a.machines.find((x) => x.node_id === agent.node && x.agents.includes(agent.agent));
-    if (m) return { ...a, usage: m.usage ?? null, usage_host: m.usage ? m.hostname : null };
+    if (m) {
+      const local = m.usage;
+      const localMeasured = local && (local.state === "ok" || local.state === "exhausted")
+        && (!local.check_reason || local.check_reason === "rate_limited");
+      const newer = localMeasured && a.usage && (a.usage.state === "ok" || a.usage.state === "exhausted") && a.usage.at > local.at;
+      return newer ? a : { ...a, usage: m.usage ?? null, usage_host: m.usage ? m.hostname : null, usage_node_id: m.usage ? m.node_id : null };
+    }
   }
   // ACCOUNTS-2: a session the switcher launched (a lease), possibly on a teammate's shared account: the pooled reading.
   return accounts.find((a) => (a.leases ?? []).some((l) => l.node_id === agent.node && l.agent === agent.agent));
@@ -97,9 +103,10 @@ export function inUse(a: AccountView): boolean {
 }
 
 /** The tighter of the 5-hour and weekly windows (what runs out first). */
-export function tightest(a: AccountView): AccountWindow | undefined {
+export function tightest(a: AccountView, now = Date.now()): AccountWindow | undefined {
   const ws = mainWindows(a.usage);
-  return [ws.session, ws.weekly, ...ws.model].filter((w): w is AccountWindow => !!w).sort((x, y) => leftPct(x) - leftPct(y))[0];
+  return [ws.session, ws.weekly, ...ws.model].filter((w): w is AccountWindow => !!w)
+    .sort((x, y) => (knownLeftPct(a.usage, x, now) ?? Infinity) - (knownLeftPct(a.usage, y, now) ?? Infinity))[0];
 }
 
 /** Neutral monogram for the provider (no logos) with the owner's initials. */
@@ -114,9 +121,9 @@ export function AccountIcon({ account, size = 30 }: { account: AccountView; size
   );
 }
 
-function levelOf(state: DisplayState, w: AccountWindow | undefined): string {
-  if (state === "unknown" || state === "relogin" || !w) return "lv-none";
-  return `lv-${meterLevel(leftPct(w))}${state === "stale" ? " is-stale" : ""}`;
+function levelOf(state: DisplayState, w: AccountWindow | undefined, left: number | null): string {
+  if (state === "unknown" || state === "relogin" || !w || left === null) return "lv-none";
+  return `lv-${meterLevel(left)}${state === "stale" ? " is-stale" : ""}`;
 }
 
 /**
@@ -128,27 +135,27 @@ export function UsageMeter({ account, window: w, label, now, thin, compact, reme
   remembered?: ResetClock;
 }) {
   const state = displayState(account.usage, now);
-  const known = !!w && state !== "unknown" && state !== "relogin";
-  const left = known ? leftPct(w) : 0;
   const resetAt = w ? windowResetAt(account.clock, w) : remembered?.resets_at ?? null;
-  const reset = resetText(resetAt, now);
+  const left = w ? knownLeftPct(account.usage, w, now) : null;
+  const known = left !== null;
+  const reason = windowReason(account, w, resetAt, now);
   const foot = resetAt !== null
-    ? <ResetAt at={resetAt} now={now} />
-    : known ? " " : state === "unknown" ? (remembered ? "reset time not reported" : "no reading") : " ";
-  const valueText = known ? `${left}% left${reset ? `, ${reset}` : ""}${state === "stale" ? " (stale)" : ""}` : "unknown";
+    ? <ResetAt at={resetAt} now={now} text={w ? windowResetWhen(account.usage, resetAt, now) : resetWhen(resetAt, now)} />
+    : "reset time not reported";
+  const valueText = known ? `${left}% left, ${windowResetWhen(account.usage, resetAt, now)}${state === "stale" ? " (stale)" : ""}` : reason;
   return (
-    <div className={`acct-meter ${levelOf(state, w)}${thin ? " is-thin" : ""}${compact ? " is-compact" : ""}`}>
+    <div className={`acct-meter ${levelOf(state, w, left)}${thin ? " is-thin" : ""}${compact ? " is-compact" : ""}`}>
       {!compact && (
         <div className="acct-meter-head">
           <span className="acct-meter-label">{label}</span>
-          <span className="acct-meter-val tnum">{known ? `${left}% left` : "—"}</span>
+          <span className="acct-meter-val tnum">{known ? `${left}% left` : reason}</span>
         </div>
       )}
       <div
-        className="acct-bar" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={left} aria-valuetext={valueText}
-        aria-label={`${PROVIDER_NAME[account.provider]} ${account.label}: ${label} usage left`}
+        className="acct-bar" role={known ? "meter" : undefined} aria-valuemin={known ? 0 : undefined} aria-valuemax={known ? 100 : undefined} aria-valuenow={left ?? undefined} aria-valuetext={known ? valueText : undefined}
+        aria-label={known ? `${PROVIDER_NAME[account.provider]} ${account.label}: ${label} usage left` : undefined}
       >
-        <span className="acct-fill" style={{ width: `${left}%` }} />
+        <span className="acct-fill" style={{ width: `${left ?? 0}%` }} />
       </div>
       {!compact && (!thin || (!known && resetAt !== null)) && <div className="acct-meter-foot tnum">{foot}</div>}
     </div>
@@ -165,6 +172,12 @@ export function AccountTile({ account: a, now }: { account: AccountView; now: nu
   const avail = clockAvailability(a.clock, a.usage, now);
   const badge = effectiveAccountState(a, now);
   const ws = mainWindows(a.usage);
+  const sessionLeft = ws.session ? knownLeftPct(a.usage, ws.session, now) : null;
+  const weeklyLeft = ws.weekly ? knownLeftPct(a.usage, ws.weekly, now) : null;
+  const readingMachine = a.machines.find((m) => (a.usage_node_id ? m.node_id === a.usage_node_id : m.hostname === a.usage_host && m.usage?.at === a.usage?.at));
+  const reader = readingMachine && a.owners.length > 1 ? `${readingMachine.handle}/${readingMachine.hostname}` : a.usage_host ?? "?";
+  const offline = readingMachine && !readingMachine.online ? `, offline since ${readingMachine.offline_since ? absTime(readingMachine.offline_since, now) : "last contact unknown"}` : "";
+  const check = a.usage?.check_reason || a.usage?.error_page ? ` · ${checkText(a.usage, a.provider)}` : "";
   const remembered = (kind: ResetClock["kind"]) => clockFor(a.clock, { kind, scope: null });
   // RESET-CLOCK-1: model windows remembered from an older reading (no current one lists them).
   const modelRows = ws.model.length ? [] : clockRows(a.clock, now).filter((r) => r.kind === "weekly_model");
@@ -182,11 +195,17 @@ export function AccountTile({ account: a, now }: { account: AccountView; now: nu
           </span>
           <span className="acct-label truncate" title={a.label}>{a.label}</span>
         </span>
-        <StateBadge state={badge} />
+        {a.usage?.reason === "reading_now" ? <span className="acct-state acct-state-unknown">Reading now</span> : <StateBadge state={badge} />}
       </span>
       <span className="acct-compact-bars">
-        <span className={`acct-meter is-compact ${levelOf(state, ws.session)}`}>5-hour: {ws.session ? `${leftPct(ws.session)}% left` : "—"}<span className="acct-bar" aria-hidden="true"><span className="acct-fill" style={{ width: `${ws.session ? leftPct(ws.session) : 0}%` }} /></span></span>
-        <span className={`acct-meter is-compact ${levelOf(state, ws.weekly)}`}>Weekly: {ws.weekly ? `${leftPct(ws.weekly)}% left` : "—"}<span className="acct-bar" aria-hidden="true"><span className="acct-fill" style={{ width: `${ws.weekly ? leftPct(ws.weekly) : 0}%` }} /></span></span>
+        {a.compute ? (
+          <span className="tnum muted">{computeLine(a.compute)}</span>
+        ) : (
+          <>
+            <span className={`acct-meter is-compact ${levelOf(state, ws.session, sessionLeft)}`}>5-hour: {sessionLeft !== null ? `${sessionLeft}% left` : "—"}<span className="acct-bar" aria-hidden="true"><span className="acct-fill" style={{ width: `${sessionLeft ?? 0}%` }} /></span></span>
+            <span className={`acct-meter is-compact ${levelOf(state, ws.weekly, weeklyLeft)}`}>Weekly: {weeklyLeft !== null ? `${weeklyLeft}% left` : "—"}<span className="acct-bar" aria-hidden="true"><span className="acct-fill" style={{ width: `${weeklyLeft ?? 0}%` }} /></span></span>
+          </>
+        )}
         <span>{a.machines.length} machine{a.machines.length === 1 ? "" : "s"}</span>
       </span>
       </>}>
@@ -195,10 +214,18 @@ export function AccountTile({ account: a, now }: { account: AccountView; now: nu
           <li key={m.node_id} className={m.online ? "" : "is-off"}>
             <span className={`dot ${m.online ? "dot-on" : "dot-off"}`} aria-hidden="true" />
             <span className="acct-machine-name truncate">{m.handle}/{m.hostname}</span>
-            <span className="muted tnum">{m.online ? (m.agents.length ? `${m.agents.length} agent${m.agents.length === 1 ? "" : "s"}` : "idle") : "offline"}</span>
+            <span className="muted tnum">{m.online ? (m.agents.length ? `${m.agents.length} agent${m.agents.length === 1 ? "" : "s"}` : "idle") : `offline since ${m.offline_since ? absTime(m.offline_since, now) : "last contact unknown"}`}</span>
           </li>
         ))}
       </ul>
+      {a.machines.filter((m) => m.vault_needs_import).map((m) => (
+        <p key={`import-${m.node_id}`} className="acct-note acct-note-info" role="status">
+          A newer login for this account is on {m.hostname}; run <code>walkie accounts import</code> to replace the vault copy.
+        </p>
+      ))}
+      {a.machines.filter((m) => m.usage?.state === "relogin" && m !== readingMachine).map((m) => (
+        <p key={m.node_id} className="acct-note acct-note-bad" role="status">Needs re-login on {m.hostname}.</p>
+      ))}
       {state === "relogin" ? (
         <div className="acct-note acct-note-bad" role="status">
           <strong>Login expired.</strong> {reloginStep(a.provider, host)}.
@@ -225,8 +252,17 @@ export function AccountTile({ account: a, now }: { account: AccountView; now: nu
               <ResetAt at={avail.since} now={now} text={absTime(avail.since, now)} />; no reading since.
             </div>
           )}
-          {(ws.session || !ws.weekly) && <UsageMeter account={a} window={ws.session} label={ws.session ? windowLabel(ws.session) : "5-hour"} now={now} remembered={remembered("session")} />}
-          {(ws.weekly || !ws.session) && <UsageMeter account={a} window={ws.weekly} label="Weekly" now={now} remembered={remembered("weekly")} />}
+          {a.compute && (
+            <div className="acct-note acct-note-info tnum" role="status">
+              <strong>Colab compute:</strong> {computeLine(a.compute)}
+            </div>
+          )}
+          {(!a.compute || ws.session || ws.weekly) && (
+            <>
+              {(ws.session || !ws.weekly) && <UsageMeter account={a} window={ws.session} label={ws.session ? windowLabel(ws.session) : "5-hour"} now={now} remembered={remembered("session")} />}
+              {(ws.weekly || !ws.session) && <UsageMeter account={a} window={ws.weekly} label="Weekly" now={now} remembered={remembered("weekly")} />}
+            </>
+          )}
           {ws.model.map((w) => <UsageMeter key={w.scope ?? "model"} account={a} window={w} label={windowLabel(w)} now={now} thin />)}
           {modelRows.map((r) => (
             <UsageMeter key={r.scope ?? "model"} account={a} window={undefined} label={r.label} now={now} thin remembered={clockFor(a.clock, r)} />
@@ -236,16 +272,17 @@ export function AccountTile({ account: a, now }: { account: AccountView; now: nu
       <ResetsRow account={a} now={now} />
       <VaultLine account={a} />
       <LeaseList account={a} now={now} />
-      {a.claimed_by.length > 0 && (
-        <p className="acct-claim muted">Also reported by {a.claimed_by.join(", ")}: unverified, shown separately.</p>
+      {a.owners.length > 1 ? <p className="acct-claim muted">Reported by multiple members; cross-member claim unverified for scheduling.</p> : a.claimed_by.length > 0 && (
+        <p className="acct-claim muted">Also reported by {a.claimed_by.join(", ")}: unverified for scheduling.</p>
       )}
       <footer className="acct-tile-foot muted">
+        {a.usage && now - a.usage.at > STALE_MS && !meterlessWaiting(a.usage, now) && (state === "unknown" || state === "relogin") && <strong>Stale · </strong>}
         {state === "unknown" && a.usage && a.usage.state !== "unknown"
-          ? `No current reading: the last one is ${ago(a.usage.at, now)} old, from ${a.usage_host ?? "?"}.`
+          ? `No current reading: the last one is ${ago(a.usage.at, now)} old, from ${reader}${offline}${check}.`
           : state === "unknown"
-          ? `Usage unknown: ${reasonText(a.usage?.reason ?? null)}.`
+          ? a.usage?.reason === "reading_now" ? "Reading now; no confirmed usage yet." : `Usage unknown: ${checkText(a.usage, a.provider)}. ${a.usage ? `Last read ${agoLong(a.usage.at, now)} from ${reader}${offline}.` : "Not read yet."}`
           : a.usage
-            ? `${state === "stale" ? "Stale: last reading" : "Updated"} ${agoLong(a.usage.at, now)} from ${a.usage_host ?? "?"}${a.usage.source === "session" ? " (session file)" : a.usage.source === "log" ? " (CLI log)" : ""}.`
+            ? `${state === "stale" ? "Stale: last reading" : "Updated"} ${agoLong(a.usage.at, now)} from ${reader}${offline}${a.usage.source === "session" ? " (session file)" : a.usage.source === "log" ? " (CLI log)" : ""}${a.usage.via === "direct" ? " (read with this machine's login)" : ""}${check}.`
             : "No reading yet."}
       </footer>
       </RememberedDetails>
@@ -278,15 +315,14 @@ export function AccountMini({ account: a, now }: { account: AccountView; now: nu
 /** On an agent card: which account it runs on and what is left of its tightest window (`labelled`: with its label). */
 export function AccountChip({ account: a, now, labelled }: { account: AccountView; now: number; labelled?: boolean }) {
   const state = displayState(a.usage, now);
-  const w = tightest(a);
-  const known = !!w && state !== "unknown" && state !== "relogin";
-  const left = known ? leftPct(w) : null;
+  const w = tightest(a, now);
+  const left = w ? knownLeftPct(a.usage, w, now) : null;
   return (
-    <span className={`acct-chip is-${state} ${levelOf(state, w)}`} data-provider={a.provider} title={`${PROVIDER_NAME[a.provider]} ${a.label}: ${usageLine(a, now)}`}>
+    <span className={`acct-chip is-${state} ${levelOf(state, w, left)}`} data-provider={a.provider} title={`${PROVIDER_NAME[a.provider]} ${a.label}: ${usageLine(a, now)}`}>
       <span className="acct-chip-mono" aria-hidden="true">{PROVIDER_MONOGRAM[a.provider]}</span>
       {labelled && <span className="acct-chip-label truncate" aria-hidden="true">{a.label}</span>}
       <span className="acct-chip-bar" aria-hidden="true"><span className="acct-fill" style={{ width: `${left ?? 0}%` }} /></span>
-      <span className="tnum">{state === "relogin" ? "re-login" : state === "exhausted" ? "0%" : left === null ? "?" : `${left}%`}</span>
+      <span className="tnum">{state === "relogin" ? "re-login" : left === null ? "unknown" : `${left}% left`}</span>
       <span className="sr-only">{` ${PROVIDER_NAME[a.provider]} account ${a.label}, ${usageLine(a, now)}`}</span>
     </span>
   );

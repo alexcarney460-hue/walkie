@@ -9,7 +9,7 @@
 // defanged (one-line fields), plus a `trust` field per item. A person's terminal (no agent in the
 // environment) sees the usual output.
 import { leftPct, usageUntil } from "../protocol/accounts-format.ts";
-import { isAccountLabel, MODEL_SCOPE_RE, PLAN_RE, PROVIDERS, UsageReason, type AccountUsage, type AccountView, type ResetClock } from "../protocol/accounts.ts";
+import { AccountCompute, isAccountLabel, MODEL_SCOPE_RE, PLAN_RE, PROVIDERS, UsageReason, type AccountUsage, type AccountView, type ResetClock } from "../protocol/accounts.ts";
 import { validClock } from "../accounts/clock.ts";
 import type { AgentView, AskView, Event, TeamView } from "../protocol/schemas.ts";
 import { defang, wrapForModel, type WrapSubject } from "../protocol/safety.ts";
@@ -246,16 +246,20 @@ const ACCOUNT_ID = /^[0-9a-f]{24}$/;
 
 export interface AgentAccountUsage {
   at: number | null; state: string; reason: string | null; source: string; until: number | null;
+  check_reason?: string;
+  error_page?: true;
   windows: { kind: string; left_pct: number; used_pct: number | null; resets_at: number | null; window_s: number | null; scope: string | null }[];
 }
 export interface AgentAccountView {
   key: string; id: string; provider: string; label: string | null; plan: string | null; owners: string[]; claimed_by: string[];
-  machines: { node_id: string; hostname: string; handle: string; online: boolean; agents: string[]; usage: AgentAccountUsage | null }[];
+  machines: { node_id: string; hostname: string; handle: string; online: boolean; agents: string[]; usage: AgentAccountUsage | null; compute?: AccountCompute }[];
   usage: AgentAccountUsage | null; usage_host: string | null;
   /** The machine whose reading `usage` is (provenance). */
   reported_by: { handle: string; hostname: string; node_id: string } | null;
   /** RESET-CLOCK-1: the last reported reset time per window (validated numbers and enums only). */
   clock: ResetClock[];
+  /** Bundled account compute summary (validated numbers and accelerator enums only). */
+  compute?: AccountCompute;
   trust: Trust;
 }
 
@@ -265,6 +269,8 @@ function accountUsageJson(u: AccountUsage | null | undefined): AgentAccountUsage
   return {
     at: num(u.at), state: ACCOUNT_STATES.has(u.state) ? u.state : "unknown",
     reason: typeof u.reason === "string" && USAGE_REASONS.has(u.reason) ? u.reason : null,
+    ...(typeof u.check_reason === "string" && USAGE_REASONS.has(u.check_reason) ? { check_reason: u.check_reason } : {}),
+    ...(u.error_page === true ? { error_page: true as const } : {}),
     // RESET-CLOCK-1: an older peer's Grok placeholder is not a reset time (usageUntil).
     source: USAGE_SOURCES.has(u.source) ? u.source : "none", until: usageUntil({ at: num(u.at) ?? 0, source: u.source, until: num(u.until) }),
     windows: windows.map((w) => {
@@ -278,15 +284,25 @@ function accountUsageJson(u: AccountUsage | null | undefined): AgentAccountUsage
   };
 }
 
+function safeAccountCompute(c: unknown): AccountCompute | undefined {
+  const p = AccountCompute.safeParse(c);
+  return p.success ? p.data : undefined;
+}
+
 export function accountViewJson(a: AccountView): AgentAccountView {
-  const machines = (Array.isArray(a.machines) ? a.machines : []).map((m) => ({
-    node_id: defang(m.node_id, 64), hostname: defang(m.hostname, 63), handle: defang(m.handle, 80), online: m.online === true,
-    agents: (Array.isArray(m.agents) ? m.agents : []).filter((x): x is string => typeof x === "string" && AGENT_REF.test(x)),
-    usage: accountUsageJson(m.usage),
-  }));
+  const machines = (Array.isArray(a.machines) ? a.machines : []).map((m) => {
+    const compute = safeAccountCompute(m.compute);
+    return {
+      node_id: defang(m.node_id, 64), hostname: defang(m.hostname, 63), handle: defang(m.handle, 80), online: m.online === true,
+      agents: (Array.isArray(m.agents) ? m.agents : []).filter((x): x is string => typeof x === "string" && AGENT_REF.test(x)),
+      usage: accountUsageJson(m.usage),
+      ...(compute ? { compute } : {}),
+    };
+  });
   const owner = defang(a.owners?.[0] ?? "", 80);
   const host = typeof a.usage_host === "string" ? defang(a.usage_host, 63) : null;
-  const from = host === null ? undefined : machines.find((m) => m.hostname === host && m.handle === owner);
+  const from = a.usage_node_id ? machines.find((m) => m.node_id === a.usage_node_id) : host === null ? undefined : machines.find((m) => m.hostname === host && m.handle === owner);
+  const compute = safeAccountCompute(a.compute);
   return {
     key: defang(a.key, 120), id: ACCOUNT_ID.test(a.id) ? a.id : "invalid",
     provider: (PROVIDERS as readonly string[]).includes(a.provider) ? a.provider : "unknown",
@@ -296,6 +312,7 @@ export function accountViewJson(a: AccountView): AgentAccountView {
     machines, usage: accountUsageJson(a.usage), usage_host: host,
     reported_by: from ? { handle: from.handle, hostname: from.hostname, node_id: from.node_id } : null,
     clock: validClock(a.clock),
+    ...(compute ? { compute } : {}),
     trust: "team-member",
   };
 }
@@ -305,12 +322,15 @@ export function accountViewForModel(a: AccountView): AccountView {
   const j = accountViewJson(a);
   const usage = (u: AgentAccountUsage | null): AccountUsage | null => (u ? {
     at: u.at ?? 0, state: u.state as AccountUsage["state"], reason: u.reason as AccountUsage["reason"], source: u.source as AccountUsage["source"], until: u.until,
+    ...(u.check_reason ? { check_reason: u.check_reason as AccountUsage["check_reason"] } : {}),
+    ...(u.error_page ? { error_page: true as const } : {}),
     windows: u.windows.map((w) => ({ kind: w.kind as AccountUsage["windows"][number]["kind"], used_pct: w.used_pct ?? 100, resets_at: w.resets_at, window_s: w.window_s, scope: w.scope })),
   } : null);
   return {
     key: j.key, id: j.id, provider: j.provider as AccountView["provider"], label: j.label ?? "(label withheld)", plan: j.plan,
-    owners: j.owners, claimed_by: j.claimed_by, usage: usage(j.usage), usage_host: j.usage_host, last_seen: num(a.last_seen) ?? 0, clock: j.clock,
-    machines: j.machines.map((m) => ({ node_id: m.node_id, hostname: m.hostname, handle: m.handle, online: m.online, self: false, agents: m.agents, usage: usage(m.usage) })),
+    owners: j.owners, claimed_by: j.claimed_by, usage: usage(j.usage), usage_host: j.usage_host, usage_node_id: j.reported_by?.node_id ?? null, last_seen: num(a.last_seen) ?? 0, clock: j.clock,
+    ...(j.compute ? { compute: j.compute } : {}),
+    machines: j.machines.map((m) => ({ node_id: m.node_id, hostname: m.hostname, handle: m.handle, online: m.online, self: false, agents: m.agents, usage: usage(m.usage), ...(m.compute ? { compute: m.compute } : {}) })),
   };
 }
 

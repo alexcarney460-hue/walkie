@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Armchair, Bot, CircleHelp, FileText, FolderKanban, Gauge, Hash, House, LayoutGrid, ListChecks, Lock, LogOut, MessagesSquare, Moon, Newspaper, Plug, Search, Settings, Sparkles, User, Users } from "lucide-react";
+import { Armchair, Bot, CircleHelp, FileText, FolderKanban, Gauge, Hash, House, LayoutGrid, Lock, LogOut, MessagesSquare, Moon, Newspaper, Plug, Search, Settings, Sparkles, User, Users } from "lucide-react";
 import { api } from "../api/client.ts";
 import { STATE_LABEL, displayName } from "../lib/format.ts";
 import { getRoute, navigate } from "../lib/route.ts";
@@ -58,7 +58,6 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
       { id: "v-i", group: "Settings", label: "Integrations", icon: Plug, keys: "G I", run: () => navigate({ view: "integrations" }) },
       { id: "v-f", group: "Settings", label: "Files", icon: FileText, keys: "G F", run: () => navigate({ view: "artifacts" }) },
       { id: "v-r", group: "Settings", label: "Updates", icon: Newspaper, keys: "G R", run: () => navigate({ view: "updates" }) },
-      { id: "v-n", group: "Settings", label: "Plain-language board", icon: ListChecks, keys: "G N", run: () => navigate({ view: "simple" }) },
       { id: "v-models", group: "Settings", label: "Local models", icon: Bot, run: () => navigate({ view: "settings", tab: "models" }) },
     ];
     const agentCmds: Cmd[] = agents.map((a) => ({

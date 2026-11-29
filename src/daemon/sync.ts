@@ -51,6 +51,8 @@ export interface PeerState {
   stats?: MachineStats;
   /** The peer's accounts from its last `vv` answer (kept while it is offline; cleared when it stops sending them). */
   accounts?: AccountsSnapshot;
+  /** The peer's additive Google accounts + bundled compute summary from its last `vv` answer. */
+  googleAccounts?: AccountsSnapshot;
   /** The peer's split-run sharing state from its last `vv` answer (WALKIE-POOL-2); absent from older daemons. */
   pool?: PoolShare;
 }
@@ -576,8 +578,10 @@ export class SyncManager {
         }
       }
       s.pool = peerVv.pool;
-      if (JSON.stringify(s.accounts ?? null) !== JSON.stringify(peerVv.accounts ?? null)) {
+      if (JSON.stringify(s.accounts ?? null) !== JSON.stringify(peerVv.accounts ?? null)
+        || JSON.stringify(s.googleAccounts ?? null) !== JSON.stringify(peerVv.google_accounts ?? null)) {
         s.accounts = peerVv.accounts;
+        s.googleAccounts = peerVv.google_accounts;
         this.core.hub.accountsChanged();
       }
       this.reported.set(n.node_id, { at: this.now(), stall: this.stallTotal(), online: new Set(peerVv.online ?? []) });

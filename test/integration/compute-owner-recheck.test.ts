@@ -147,6 +147,7 @@ test("made a member: the queued rental is not started and the lost rent is not s
   expect(site.starts).toHaveLength(starts);
   expect(site.rents).toBe(rents);
   expect(loadPending(alex.home)).toHaveLength(1); // kept: recovered with the same key if alex is an owner again
+  await alex.d.log.flush?.();
   const log = await Bun.file(alex.d.paths.log).text();
   const lines = log.split("\n").filter((l) => l.includes("compute_start_refused") || l.includes("compute_rent_refused"));
   expect(lines.filter((l) => l.includes("compute_start_refused") && l.includes(queued.id))).toHaveLength(1); // once, not every round

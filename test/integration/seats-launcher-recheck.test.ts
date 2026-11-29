@@ -48,10 +48,13 @@ function holdPreparation(): void {
 const preparing = (id: string) => waitFor(() => seatsFor(arvid.d.core)?.isRunning(id) ? true : null, { what: `seat ${id} preparing on arvid` });
 /** The seat's runtime process exists (it was spawned; while the person is busy, spawned stopped). */
 const spawned = (id: string) => waitFor(() => (seatsFor(arvid.d.core) as unknown as { seats: Map<string, { child: unknown }> } | undefined)?.seats.get(id)?.child ? true : null, { what: `seat ${id} spawned on arvid` });
-/** Bob a member again, and back in arvid's seats channel (a launcher there). */
+/** Bob a member again, and back in arvid's seats channel (a launcher there) on both daemons. */
 async function restoreBob(): Promise<void> {
   await alex.client().setRole("bob", "member");
-  await waitFor(() => arvid.d.core.roster.channels.get(channel)?.members?.includes("bob") ? true : null, { timeoutMs: 15_000, what: "bob back in arvid's seats channel" });
+  await waitFor(() => memberByHandle(bob.d.core.roster, "bob")?.role === "member"
+    && arvid.d.core.roster.channels.get(channel)?.members?.includes("bob")
+    && bob.d.core.roster.channels.get(channel)?.members?.includes("bob") ? true : null,
+    { timeoutMs: 15_000, what: "bob restored as member and back in arvid's seats channel" });
 }
 async function demoteBob(): Promise<void> {
   await alex.client().setRole("bob", "observer");

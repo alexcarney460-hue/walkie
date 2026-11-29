@@ -381,6 +381,18 @@ export class ProjectsDb {
       `SELECT json FROM board_cards WHERE ${where.join(" AND ")} ORDER BY board, column_id, n LIMIT ?`).all(...args)
       .map((r) => JSON.parse(r.json) as CardView);
   }
+  /** Reads cards across many project channels in a single SQL query ordered newest-updated first. */
+  cardsMulti(channels: readonly string[], opts: { board?: string; states?: readonly string[]; limit: number }): CardView[] {
+    if (!channels.length) return [];
+    const where = [`channel IN (${channels.map(() => "?").join(",")})`];
+    const args: (string | number)[] = [...channels];
+    if (opts.board) { where.push("board = ?"); args.push(opts.board); }
+    if (opts.states?.length) { where.push(`state IN (${opts.states.map(() => "?").join(",")})`); args.push(...opts.states); }
+    args.push(opts.limit);
+    return this.db.query<{ json: string }, (string | number)[]>(
+      `SELECT json FROM board_cards WHERE ${where.join(" AND ")} ORDER BY updated_ts DESC LIMIT ?`).all(...args)
+      .map((r) => JSON.parse(r.json) as CardView);
+  }
   /**
    * What the status page counts (PROJECT-PAGES-1): every card of the project that is not deleted, as narrowly as it can be
    * read: where it is, its state, when it last changed, whether it is blocked and its labels (as JSON; "[]" for none).

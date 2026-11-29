@@ -2,8 +2,8 @@
 // now, when the next account frees (from the remembered reset times, counting down live), and a suggested split of
 // seats over the pooled logins. Read-only: nothing here moves a login.
 import type { AccountsPool, AccountView, NodeView } from "../api/types.ts";
-import { absTime, fullTime, PROVIDER_NAME, resetText } from "../../../src/protocol/accounts-format.ts";
-import { DEFAULT_SEAT_CAP, fleetView, nextFreeByProvider, splitLogin, suggestSplit, type SplitResult } from "../../../src/protocol/fleet.ts";
+import { absTime, fullTime, knownLeftPct, meterLevel, PROVIDER_NAME, resetText, usageLine } from "../../../src/protocol/accounts-format.ts";
+import { DEFAULT_SEAT_CAP, fleetView, mergeFleetAccounts, nextFreeByProvider, splitLogin, suggestSplit, type SplitResult } from "../../../src/protocol/fleet.ts";
 import { DEFAULT_TEAM_POLICY, PERSONAL_RESERVE_PCT } from "../../../src/protocol/pool-rules.ts";
 import { useState } from "react";
 import { load, save } from "../lib/storage.ts";
@@ -33,7 +33,7 @@ function SplitLine({ provider, split }: { provider: string; split: SplitResult }
 export function PoolPanel({ accounts, nodes, pool, now }: Props) {
   const policy = pool?.policy ?? DEFAULT_TEAM_POLICY;
   const fleet = fleetView(accounts, policy, now);
-  const pooled = policy === "company" ? accounts.filter((a) => a.machines.some((m) => m.vault?.company && !m.vault.personal)) : [];
+  const pooled = policy === "company" ? mergeFleetAccounts(accounts, now).filter((a) => a.machines.some((m) => m.vault?.company && !m.vault.personal)) : [];
   const direct = fleet.machines.flatMap((m) => m.accounts.filter((a) => a.agents.length).map((a) => ({ host: m.hostname, agents: a.agents, label: a.label, owner: a.owner })));
   const using = [
     ...fleet.using_now.map((u) => ({ key: `${u.hostname}|${u.agent ?? ""}|${u.key}`, host: u.hostname, who: u.agent ?? u.handle, label: u.label, owner: u.owner, via: "switched" as const })),
@@ -56,6 +56,14 @@ export function PoolPanel({ accounts, nodes, pool, now }: Props) {
         {pool?.by ? ` Set by @${pool.by}.` : ""}
       </p>
       <ul className="acct-pool-list">
+        {pooled.map((a) => <li key={a.key}>
+          <span className="acct-pool-k">{PROVIDER_NAME[a.provider]} · {a.label}</span>{" "}
+          <span className="tnum">{usageLine(a, now)}</span>{" "}
+          {a.usage?.windows.map((w, i) => {
+            const left = knownLeftPct(a.usage, w, now);
+            return left === null ? null : <span key={i} className={`acct-pool-band lv-${meterLevel(left)}`}>{left}% left</span>;
+          })}
+        </li>)}
         {Object.entries(frees).map(([provider, f]) => f && (
           <li key={provider} role="status">
             <span className="acct-pool-k">Next {PROVIDER_NAME[provider as keyof typeof PROVIDER_NAME] ?? provider} frees</span>{" "}
@@ -102,4 +110,3 @@ export function PoolBanner({ pool }: { pool: AccountsPool | null }) {
     </div>
   );
 }
-

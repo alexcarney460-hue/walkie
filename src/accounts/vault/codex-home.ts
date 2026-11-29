@@ -17,9 +17,10 @@ import { randomBytes } from "node:crypto";
 import { privateDir } from "./vault.ts";
 import { checkVaultDirectories, checkVaultHome, discardFailedVaultHome, tightenVaultDirectory, verifyPrivateVaultHome } from "./vault-path.ts";
 import { recordSharedCodexSessions } from "./codex-shared.ts";
+import { claimPendingHome, pendingOwnerAbandoned, PENDING_OWNER_FILE, releasePendingHome } from "./pending-owner.ts";
 
 /** Names that belong to one account and are never linked. */
-const OWN = /^(?:auth\.json.*|\.credentials\.json.*)$/;
+const OWN = /^(?:auth\.json.*|\.credentials\.json.*|\.walkie-pending-owner)$/;
 /** Names never linked into an account home (round 5): config is a cleaned copy, .env files are left out. */
 // Round 7 (Opus r6 HIGH): every TOML file, not only config.toml — Codex 0.156 profiles are `<name>.config.toml`
 // files next to it (`-p work` loads work.config.toml), and any of them can name a provider.
@@ -374,8 +375,16 @@ export function pendingCodexHome(walkieHome: string, baseHome: string): string {
   checkVaultDirectories(walkieHome, root, { create: true });
   const dir = join(root, `pending-${randomBytes(6).toString("hex")}`);
   mkdirSync(dir, { mode: 0o700 });
-  checkVaultHome(walkieHome, "codex", dir);
-  syncCodexHome(dir, baseHome);
+  try {
+    checkVaultHome(walkieHome, "codex", dir);
+    claimPendingHome(dir); // every producer, before any copying, native login or human confirmation
+    syncCodexHome(dir, baseHome);
+  } catch (err) {
+    try { removeCodexHome(dir, walkieHome); } catch {
+      try { discardFailedVaultHome(walkieHome, "codex", dir); } finally { abandonPendingCodexHome(dir, walkieHome); }
+    }
+    throw err;
+  }
   return dir;
 }
 
@@ -386,9 +395,39 @@ export function finalCodexHome(pending: string, walkieHome: string, id: string):
   try { lstatSync(dest); throw new Error("that account is already in the vault"); }
   catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
   renameSync(pending, dest);
+  try { unlinkSync(join(dest, PENDING_OWNER_FILE)); } catch { /* retained marker is irrelevant outside pending homes */ }
   try { verifyPrivateVaultHome(walkieHome, "codex", dest); }
   catch (err) { discardFailedVaultHome(walkieHome, "codex", dest); throw err; }
   return dest;
+}
+
+/** Swap a staged login into the stable account home, rolling the files back if the vault update fails. */
+export function replaceCodexHome<T>(pending: string, walkieHome: string, id: string, commit: (home: string) => T): T {
+  if (!/^[0-9a-f]{24}$/.test(id) || resolve(dirname(pending)) !== resolve(vaultCodexRoot(walkieHome))
+    || !/^pending-[0-9a-f]{12}$/.test(basename(pending))) throw new Error("invalid account home replacement");
+  const dest = join(vaultCodexRoot(walkieHome), id);
+  verifyPrivateVaultHome(walkieHome, "codex", pending);
+  verifyPrivateVaultHome(walkieHome, "codex", dest);
+  const real = readdirSync(dest).filter((n) => !OWN.test(n) && !lstatSync(join(dest, n)).isSymbolicLink()
+    && !isManagedConfig(join(dest, n)) && !((n === "agents" || n === AGENT_CONFIGS_DIR) && lstatSync(join(dest, n)).isDirectory()));
+  if (real.length) throw new Error("existing Codex home has files that must be moved before replacing its login");
+  const backup = join(vaultCodexRoot(walkieHome), `replaced-${randomBytes(6).toString("hex")}`);
+  renameSync(dest, backup);
+  let result: T;
+  try {
+    renameSync(pending, dest);
+    verifyPrivateVaultHome(walkieHome, "codex", dest);
+    result = commit(dest);
+  } catch (err) {
+    if (existsSync(dest)) renameSync(dest, pending);
+    renameSync(backup, dest);
+    throw err;
+  }
+  try { unlinkSync(join(dest, PENDING_OWNER_FILE)); } catch { /* committed; marker is irrelevant outside pending homes */ }
+  // Cleanup follows the committed swap. The old home may be retained if the filesystem refuses deletion;
+  // the live vault row and stable home already name only the replacement.
+  try { removeCodexHome(backup, walkieHome); } catch { /* safe old home retained for manual cleanup */ }
+  return result;
 }
 
 /**
@@ -437,4 +476,43 @@ function isLink(p: string): boolean {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw err;
   }
+}
+
+/** Minimum age for cleanup; the sweep also requires positive abandonment and no vault reference. */
+export const PENDING_STALE_MS = 10 * 60_000;
+
+/** Producer finished but could not remove its staging copy. Absence or uncertain ownership is never promoted. */
+export function abandonPendingCodexHome(home: string, walkieHome: string): void {
+  if (!/^pending-[0-9a-f]{12}$/.test(basename(home))) return;
+  try { if (checkVaultHome(walkieHome, "codex", home, { missingOk: true })) releasePendingHome(home); } catch { /* keep uncertain */ }
+}
+
+/**
+ * Removes stale `pending-*` staging homes left behind when an import's cleanup failed twice (round 8, Codex/Kimi).
+ * Only a directory directly inside this vault's Codex root, named like a staging home, not referenced by any vault
+ * entry or in-flight import, older than PENDING_STALE_MS, and positively abandoned is touched. Missing/malformed
+ * ownership and failed process lookups are retained, irrespective of age.
+ * Returns the homes removed; a home that still cannot be removed is reported through `onError` and left in place.
+ */
+export function sweepStalePendingHomes(walkieHome: string, referenced: readonly string[], inFlight: ReadonlySet<string>, now: number,
+  onError: (home: string, err: unknown) => void = () => undefined): string[] {
+  const root = vaultCodexRoot(walkieHome);
+  const keep = new Set([...referenced, ...inFlight].map((h) => resolve(h)));
+  let names: string[];
+  try { names = readdirSync(root); } catch { return []; }
+  const removed: string[] = [];
+  for (const name of names) {
+    if (!/^pending-[0-9a-f]{12}$/.test(name)) continue;
+    const home = join(root, name);
+    if (keep.has(resolve(home))) continue;
+    try {
+      const st = lstatSync(home);
+      if (!st.isDirectory() || now - st.mtimeMs < PENDING_STALE_MS) continue;
+      checkVaultHome(walkieHome, "codex", home);
+      if (!pendingOwnerAbandoned(home)) continue;
+      try { removeCodexHome(home, walkieHome); } catch { discardFailedVaultHome(walkieHome, "codex", home); }
+      removed.push(home);
+    } catch (err) { onError(home, err); }
+  }
+  return removed;
 }

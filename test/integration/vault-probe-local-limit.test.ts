@@ -13,7 +13,10 @@ beforeAll(async () => {
 }, 30_000);
 afterAll(async () => { await cluster.close(); });
 
-test("twenty local lease attempts exhaust readiness without consuming a probe token", async () => {
+test("exhausting the local lease guard blocks readiness probes without consuming a probe token", async () => {
+  // Drain the local guard down to 20 tokens (WALK-206 raised capacity from 20 to 3600), then exhaust the rest over HTTP.
+  const bucket = { capacity: 3600, perSecond: 1 };
+  for (let i = 0; i < 3580; i++) expect(borrower.d.core.limiter.take("vault-lease-local", bucket)).toBe(true);
   for (let i = 0; i < 20; i++) {
     const error = await borrower.client().vaultLease(body).then(() => null, (e: unknown) => e as WalkieError);
     expect(error?.code).toBe("not_found");

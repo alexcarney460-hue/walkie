@@ -117,6 +117,17 @@ describe("company pool: the router across machines, the personal reserve", () =>
     expect(c?.nodes).toBeUndefined();
   });
 
+  test("failed renewal removes that holder but keeps an eligible alternate", () => {
+    const machine = view().machines[0]!;
+    const broken = { ...machine, node_id: "broken", vault: { policy: "own" as const, company: true as const, home_at: 20, renew_failed: true as const } };
+    const healthy = { ...machine, node_id: "healthy", vault: { policy: "own" as const, company: true as const, home_at: 10 } };
+    const account = view({ machines: [broken, healthy] });
+    expect(candidatesFrom({ ...base, pooled: on({ accounts: [account] }) })[0]).toMatchObject({ node: "healthy" });
+    expect(fleetView([account], "company", T0).machines.find((m) => m.node_id === "healthy")?.accounts[0]?.lender).toBe(true);
+    expect(fleetView([account], "company", T0).machines.find((m) => m.node_id === "broken")?.accounts[0]?.lender).toBe(false);
+    expect(candidatesFrom({ ...base, pooled: on({ accounts: [view({ machines: [broken] })] }) })).toEqual([]);
+  });
+
   test("mayLeaseUnder: own/shared as before; the pool needs the holder's company flag AND this machine knowing it is on", () => {
     const v = { policy: "local" as const, company: true as const };
     expect(mayLeaseUnder(v, "kira", "alex", "company", "member")).toBe(true);
@@ -236,6 +247,13 @@ describe("the home machine lends (vault-lease)", () => {
     expect((await grantLease(core, { ...shared, sharing: true, nonces: new NonceBook() }, "node-kira", kira, req(), now())).owner).toBe("alex");
   });
 
+  test("a vault copy superseded by a direct login cannot be leased", async () => {
+    const { core, alex } = owner();
+    core.accounts = { at: now(), accounts: [{ id: B, provider: "codex", label: "Codex account", plan: null, agents: [], usage: null, last_seen: now(), vault_needs_import: true }] };
+    const d = { vault: vault([{ id: B, provider: "codex", home: "/x" }], codexAuth(Date.now() + 86_400_000)), sharing: false, nonces: new NonceBook() };
+    await expect(grantLease(core, d, "node-alex-2", alex, req(B), now())).rejects.toMatchObject({ code: "superseded", status: 409 });
+  });
+
   test("pool ON: a member's machine gets a login not marked personal; never an observer; personal is honoured; OFF again stops new leases", async () => {
     const { core } = owner();
     expect((await grantLease(core, pool(), "node-kira", kira, req(), now())).owner).toBe("alex");
@@ -309,9 +327,9 @@ describe("the team's pool setting: off by default, fail closed, persisted; an up
     const up = Vault.open(w, { keystore: fileKeyStore(w) });
     const e = up.get(A) as VaultEntry;
     expect([e.policy, e.personal]).toEqual(["own", false]);
-    expect(vaultOf(e, false)).toEqual({ policy: "own", gen: e.gen, home_at: e.home_at }); // pool off: no company flag
+    expect(vaultOf(e, false)).toEqual({ policy: "own", gen: e.gen, credential_at: e.created_at, home_at: e.home_at }); // pool off: no company flag
     expect(vaultOf(e, true)).toMatchObject({ policy: "own", company: true }); // an owner turned it on: it joins
-    expect(vaultOf(up.setPersonal(A, true), true)).toEqual({ policy: "own", gen: e.gen, personal: true, home_at: e.home_at });
+    expect(vaultOf(up.setPersonal(A, true), true)).toEqual({ policy: "own", gen: e.gen, credential_at: e.created_at, personal: true, home_at: e.home_at });
     expect(up.setPersonal(A, false).personal).toBe(false);
     expect(up.promote(A, 777).home_at).toBe(777);
     up.close();
@@ -351,11 +369,11 @@ describe("the team's pool setting: off by default, fail closed, persisted; an up
   test("on the wire the pool is additive (company, personal, home_at): a released peer still reads the snapshot", () => {
     const e: VaultEntry = { id: A, provider: "claude", label: "Claude account", plan: null, policy: "local", share_with: [], created_at: 1, expires_at: null, home: null, linked: false, gen: "ab12", home_at: 5, personal: false };
     const badge = vaultOf(e, true);
-    expect(badge).toEqual({ policy: "local", gen: "ab12", company: true, home_at: 5 });
+    expect(badge).toEqual({ policy: "local", gen: "ab12", credential_at: 1, company: true, home_at: 5 });
     const snap = { at: 1, accounts: [{ id: A, provider: "claude", label: "Claude account", plan: null, agents: [], usage: null, last_seen: 1, vault: badge }], team_policy: { policy: "company", at: 3 } };
     expect(AccountsSnapshot.safeParse(snap).success).toBe(true);
     const odd = AccountsSnapshot.safeParse({ ...snap, accounts: [{ ...snap.accounts[0], vault: { ...badge, company: false, personal: "yes", home_at: -1 } }] });
-    expect(odd.success && odd.data.accounts[0]?.vault).toEqual({ policy: "local", gen: "ab12" });
+    expect(odd.success && odd.data.accounts[0]?.vault).toEqual({ policy: "local", gen: "ab12", credential_at: 1 });
     const Pre5Vault = z.object({ policy: z.enum(["local", "own", "shared"]), share_with: z.array(z.string()).optional(), gen: z.string().optional() });
     const Pre5 = z.object({ at: z.number(), accounts: z.array(z.object({ id: z.string(), vault: Pre5Vault.optional() })) });
     expect(Pre5.safeParse(snap).success).toBe(true);
@@ -398,11 +416,15 @@ describe("the fleet listing and the suggested split", () => {
     expect(f.using_now).toEqual([{ key: `alex:${A}`, label: "al***@ex***.com", provider: "claude", owner: "alex", handle: "kira", hostname: "kira-mac", agent: "cx-9", since: T0 - H, verified: true }]);
     expect(nextFreeByProvider(list, T0)).toEqual({ claude: { at: T0 + H, account: B, key: `kira:${B}`, label: "ky***@ex***.com", owner: "kira" } });
     expect(JSON.stringify(f)).not.toMatch(/sk-ant|refresh|token"/);
-    const text = renderFleet(f, { policy: "company", at: null, by: null }, T0, "UTC").replace(/\x1b\[[0-9;]*m/g, "");
+    const text = renderFleet(f, { policy: "company", at: null, by: null }, T0, "UTC", list).replace(/\x1b\[[0-9;]*m/g, "");
     expect(text).toContain("alex-mini");
     expect(text).toContain("needs re-login");
     expect(text).toContain("kira-mac cx-9 → al***@ex***.com");
-    expect(text).toContain("resets in 2h 00m (9:00 PM) · seen 7:00 PM");
+    expect(text).toContain("60% left");
+    expect(text).toContain("resets in 2h 00m · 9:00 PM");
+    expect(text).toContain("5-hour             ██████░░░░ 60% left resets in 2h 00m · 9:00 PM\n  Weekly             ████████░░ 80% left resets in 3d 0h · Wed 7:00 PM\n  read now ago");
+    expect(text).toContain("read now ago");
+    expect(text).toContain("read 3h 00m ago");
   });
 
   test("suggest a split: seats follow room (net of the reserve on other people's machines); an out login waits", () => {
@@ -554,6 +576,81 @@ describe("what the home machine does for its lent logins (service)", () => {
     svc.stop();
   });
 
+  test("failed renewal is published and a successful renewal clears it", async () => {
+    let time = T0;
+    let fail = true;
+    let fresh = false;
+    const snaps: unknown[] = [];
+    const svc = new AccountsService(dir(), quiet, (snapshot) => snaps.push(snapshot), {
+      home: dir(), poll: false, clock: () => time,
+      vault: { list: () => [entry()], claudeToken: async () => TOKEN, codexExpiry: () => fresh ? time + 3 * H : T0 + H },
+      codexAppServer: async () => { if (fail) throw new Error("fixture unavailable"); return { request: async () => ({}), notify: () => undefined, close: () => undefined }; },
+    });
+    svc.syncVault();
+    svc.renewCodex(B);
+    await Bun.sleep(5);
+    const badge = svc.snapshot().accounts[0]?.vault;
+    expect(badge).toMatchObject({ renew_failed: true });
+    const remote: AccountView = { key: `alex:${B}`, id: B, provider: "codex", label: "al***@ex***.com", plan: null,
+      owners: ["alex"], claimed_by: [], usage: null, usage_host: null, last_seen: T0, leases: [],
+      machines: [{ node_id: "home", hostname: "home", handle: "alex", online: true, self: false, agents: [], usage: null, vault: badge }] };
+    const candidates = candidatesFrom({ provider: "codex", entries: [], pooled: { accounts: [remote], me: "alex" }, saved: new Map(), marks: {}, localLeases: new Map() });
+    expect(candidates[0]).toMatchObject({ id: B, unavailable: true });
+    expect(selectOwnFirst(candidates, { provider: "codex", now: T0 }).pick).toBeNull();
+    expect(snaps.length).toBeGreaterThan(1);
+    fail = false;
+    time += H;
+    svc.renewCodex(B);
+    await Bun.sleep(5);
+    expect(svc.snapshot().accounts[0]?.vault?.renew_failed).toBe(true);
+    fresh = true;
+    time += H;
+    svc.renewCodex(B);
+    await Bun.sleep(5);
+    expect(svc.snapshot().accounts[0]?.vault?.renew_failed).toBeUndefined();
+    svc.stop();
+  });
+
+  test("renewal failure survives restart and does not follow a replacement credential", async () => {
+    const home = dir();
+    let gen = "ab12";
+    const opts = { home: dir(), poll: false, clock: () => T0,
+      vault: { list: () => [entry({ gen })], claudeToken: async () => TOKEN, codexExpiry: () => T0 + H },
+      codexAppServer: async () => { throw new Error("fixture unavailable"); } };
+    const first = new AccountsService(home, quiet, () => undefined, opts);
+    first.syncVault();
+    first.renewCodex(B);
+    await Bun.sleep(5);
+    expect(first.snapshot().accounts[0]?.vault?.renew_failed).toBe(true);
+    first.stop();
+    const second = new AccountsService(home, quiet, () => undefined, opts);
+    second.syncVault();
+    expect(second.snapshot().accounts[0]?.vault?.renew_failed).toBe(true);
+    gen = "cd34";
+    second.syncVault();
+    expect(second.snapshot().accounts[0]?.vault?.renew_failed).toBeUndefined();
+    second.stop();
+  });
+
+  test("an old renewal result cannot mark a replacement credential", async () => {
+    let gen = "ab12";
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const svc = new AccountsService(dir(), quiet, () => undefined, {
+      home: dir(), poll: false, clock: () => T0,
+      vault: { list: () => [entry({ gen })], claudeToken: async () => TOKEN, codexExpiry: () => T0 + H },
+      codexAppServer: async () => { await gate; throw new Error("fixture unavailable"); },
+    });
+    svc.syncVault();
+    svc.renewCodex(B);
+    gen = "cd34";
+    svc.syncVault();
+    release();
+    await Bun.sleep(5);
+    expect(svc.snapshot().accounts[0]?.vault?.renew_failed).toBeUndefined();
+    svc.stop();
+  });
+
   test("roomLeft: the lender's reserve check reads its own current reading; none under an hour old = unknown", () => {
     const svc = new AccountsService(dir(), quiet, () => undefined, { home: dir(), poll: false, vault: { list: () => [entry()], claudeToken: async () => TOKEN } });
     svc.syncVault();
@@ -572,4 +669,3 @@ test("pre.7 RC: an older peer's Grok placeholder is not a 'frees at' time in the
   expect(nextFreeByProvider([g], T0)).toEqual({ grok: null });
   expect(splitLogin(g, "company", T0)).toMatchObject({ usable: false, resets_at: null });
 });
-

@@ -13,6 +13,7 @@
 .rt-kimi, [data-provider="kimi"], .acct-p-kimi { --rt: var(--h-kimi); }
 .rt-local { --rt: var(--h-local); }
 [data-provider="grok"], .acct-p-grok { --rt: var(--h-grok); }
+.rt-gemini, [data-provider="google"], .acct-p-google { --rt: var(--h-google); }
 
 /* ---- accent: primary actions, selection, focus, links ---- */
 .btn-primary {

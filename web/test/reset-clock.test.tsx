@@ -48,7 +48,7 @@ test("its reset passed with no reading since: 'Should be available again (not ye
   expect(out).toContain(">Likely available<");
   expect(text(out)).toContain("Should be available again (not yet confirmed). The limit reset at");
   expect(text(out)).toContain("no reading since.");
-  expect(text(out)).toContain("reset passed at");
+  expect(text(out)).toContain("should be full again · reset");
   expect(text(out)).not.toMatch(/100% left|0% used/);
 });
 
@@ -88,4 +88,3 @@ test("pre.7 RC delta: an exhausted reading with no reported reset is not 'Exhaus
   const fresh = { ...u, at: NOW - 10 * 60_000 };
   expect(tile(acct({ usage: fresh, clock: [] }))).toContain("acct-state-exhausted");
 });
-

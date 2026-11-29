@@ -12,7 +12,6 @@ import { importClaudeLogin } from "../../src/accounts/vault/import.ts";
 import { poolNoticeLines } from "../../src/cli/commands/accounts-pool.ts";
 import type { Ctx } from "../../src/cli/context.ts";
 import { setTtyForTests, type Tty } from "../../src/cli/tty.ts";
-import { adoptRemoteRun, resetRemoteRunForTests } from "../../src/client/remote-run.ts";
 import { loadConfig } from "../../src/daemon/config.ts";
 
 const TOKEN = ("sk" + "-ant-oat01-FAKECLITOKEN0123456789abcdefghijklmnop");
@@ -50,6 +49,16 @@ function ctx(pos: string[], flags: Record<string, string | true> = {}, json = fa
 }
 
 describe("people only", () => {
+  test("lease-limit reports the actual owner and teammate hand-out policy", async () => {
+    const path = join(home, "config.json");
+    writeFileSync(path, JSON.stringify({ vault_own_lease_limit: 80 }));
+    const report = ctx(["lease-limit"], {}, true);
+    expect(await vaultCommand(report.c, "lease-limit")).toBe(0);
+    expect(JSON.parse(report.out[0]!)).toEqual({ own_machine_holder_limit_per_hour: null,
+      teammate_launched_and_other_person_per_node_per_hour: 10, local_request_burst: 3600, local_request_refill_per_second: 1 });
+    await expect(vaultCommand(ctx(["lease-limit", "80"]).c, "lease-limit")).rejects.toThrow(/no longer configurable/i);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ vault_own_lease_limit: 80 });
+  });
   test("daemon startup uses the default for an invalid own-fleet field", () => {
     const path = join(home, "config.json");
     for (const value of [undefined, 0, 257, 10.5, "80", null]) {
@@ -60,45 +69,6 @@ describe("people only", () => {
     expect(loadConfig(path, false).vault_own_lease_limit).toBe(128);
     writeFileSync(path, "{bad");
     expect(() => loadConfig(path, false)).toThrow(/not valid JSON/);
-  });
-
-  test("remote administration cannot change the owner-local limit", async () => {
-    const path = join(home, "config.json");
-    writeFileSync(path, JSON.stringify({ vault_own_lease_limit: 10 }));
-    adoptRemoteRun({ WALKIE_ADMIN_TOKEN: "a".repeat(48), WALKIE_AGENT: "remote-admin" });
-    try {
-      await expect(vaultCommand(ctx(["lease-limit", "80"]).c, "lease-limit")).rejects.toThrow(/local to the account owner/);
-      expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ vault_own_lease_limit: 10 });
-    } finally { resetRemoteRunForTests(); }
-  });
-
-  test("own-fleet lease limit is bounded, confirmed, and preserves unrelated configuration", async () => {
-    const path = join(home, "config.json");
-    writeFileSync(path, JSON.stringify({ seats: { allow: true, max: 16 }, vault_sharing: false }));
-    setTtyForTests(scripted(["y"]));
-    const chosen = ctx(["lease-limit", "128"], {}, true);
-    expect(await vaultCommand(chosen.c, "lease-limit")).toBe(0);
-    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ seats: { allow: true, max: 16 }, vault_sharing: false, vault_own_lease_limit: 128 });
-    expect(JSON.parse(chosen.out[0]!)).toEqual({ owner_launched_seat_per_node_per_hour: 128,
-      own_person_total_per_vault_holder_per_hour: 256, other_launchers_and_older_peers_per_node_per_hour: 10 });
-    for (const value of ["0", "257", "10.5", "80oops"]) {
-      await expect(vaultCommand(ctx(["lease-limit", value]).c, "lease-limit")).rejects.toThrow(/10..256/);
-    }
-    setTtyForTests(scripted(["n"]));
-    expect(await vaultCommand(ctx(["lease-limit", "256"]).c, "lease-limit")).toBe(1);
-    expect(JSON.parse(readFileSync(path, "utf8")).vault_own_lease_limit).toBe(128);
-  });
-
-  test("own-fleet limit refuses malformed config and respects agent admin off", async () => {
-    const path = join(home, "config.json");
-    writeFileSync(path, "{bad");
-    setTtyForTests(scripted(["y"]));
-    await expect(vaultCommand(ctx(["lease-limit", "80"]).c, "lease-limit")).rejects.toThrow(/malformed/);
-    expect(readFileSync(path, "utf8")).toBe("{bad");
-    writeFileSync(path, JSON.stringify({ agent_admin: false }));
-    setTtyForTests(null);
-    await expect(vaultCommand(ctx(["lease-limit", "80"]).c, "lease-limit")).rejects.toThrow(/agent admin is off/);
-    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ agent_admin: false });
   });
 
   test("AGENT-ADMIN-1: an agent session (or no terminal) goes ahead as its person's agent; CODEX_HOME alone is not an agent", () => {
@@ -200,6 +170,85 @@ describe("people only", () => {
 });
 
 describe("pick and exec (scripts and agents)", () => {
+  test("pick honors an explicit Codex vault account", async () => {
+    const v = Vault.open(home, { keystore: fileKeyStore(home) });
+    const a = "a".repeat(24), b = "b".repeat(24);
+    const accountA = join(home, "vault", "codex", a), accountB = join(home, "vault", "codex", b);
+    mkdirSync(accountA, { recursive: true, mode: 0o700 });
+    mkdirSync(accountB, { recursive: true, mode: 0o700 });
+    const codexAuth = (sub: string, email: string) => {
+      const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
+      const jwt = (c: Record<string, unknown>) => `${b64({ alg: "none", typ: "JWT" })}.${b64(c)}.sig`;
+      const exp = Math.floor(Date.now() / 1000) + 3600;
+      return JSON.stringify({
+        auth_mode: "chatgpt",
+        tokens: {
+          access_token: jwt({ exp }),
+          id_token: jwt({ sub, email, "https://api.openai.com/auth": { chatgpt_user_id: sub, chatgpt_account_id: `acct-${sub}` } }),
+          refresh_token: `rt-${sub}`,
+          account_id: `acct-${sub}`,
+        },
+      });
+    };
+    writeFileSync(join(accountA, "auth.json"), codexAuth("user-a", "alice@example.com"), { mode: 0o600 });
+    writeFileSync(join(accountB, "auth.json"), codexAuth("user-b", "bob@example.com"), { mode: 0o600 });
+    v.addCodex({ id: a, label: "al***@ex***.com", plan: null, home: accountA });
+    v.addCodex({ id: b, label: "bo***@ex***.com", plan: null, home: accountB });
+    v.close();
+    const chosen = ctx(["pick"], { provider: "codex", account: b }, true);
+    expect(await vaultCommand(chosen.c, "pick")).toBe(0);
+    expect(JSON.parse(chosen.out[0]!)).toMatchObject({ account: b, provider: "codex", selection_rule: "explicit_account" });
+    const cli = Bun.spawn([process.execPath, "src/cli/main.ts", "accounts", "exec", "--provider", "codex", "--account", b, "--", "/usr/bin/printenv", "WALKIE_ACCOUNT"],
+      { env: { ...process.env, WALKIE_HOME: home, WALKIE_SOCKET: join(home, "none.sock"), WALKIE_VAULT_KEYSTORE: "file", CODEX_HOME: join(home, "codex-base") }, stdout: "pipe", stderr: "pipe" });
+    const output = await new Response(cli.stdout).text();
+    const error = await new Response(cli.stderr).text();
+    expect({ exit: await cli.exited, error }).toMatchObject({ exit: 0 });
+    expect(output.trim()).toBe(b);
+  });
+  test("pick and exec honor an explicit account and exclusion without falling back", async () => {
+    const a = "a".repeat(24), b = "b".repeat(24);
+    const v = Vault.open(home, { keystore: fileKeyStore(home) });
+    await v.addClaude({ id: a, label: "al***@ex***.com", plan: null, token: TOKEN, linked: false });
+    await v.addClaude({ id: b, label: "bo***@ex***.com", plan: null, token: TOKEN.replace("FAKE", "FAKF"), linked: false });
+    v.close();
+    const picked = ctx(["pick"], { provider: "claude", account: b }, true);
+    expect(await vaultCommand(picked.c, "pick")).toBe(0);
+    expect(JSON.parse(picked.out[0]!)).toMatchObject({ account: b, selection_rule: "explicit_account" });
+    const cli = Bun.spawn([process.execPath, "src/cli/main.ts", "accounts", "pick", "--provider", "claude", "--account", b, "--json"],
+      { env: { ...process.env, WALKIE_HOME: home, WALKIE_SOCKET: join(home, "none.sock"), WALKIE_VAULT_KEYSTORE: "file" }, stdout: "pipe", stderr: "pipe" });
+    const cliOutput = await new Response(cli.stdout).text();
+    expect(await cli.exited).toBe(0);
+    expect(JSON.parse(cliOutput)).toMatchObject({ account: b, selection_rule: "explicit_account" });
+    const excluded = ctx(["pick"], { provider: "claude", exclude: a }, true);
+    expect(await vaultCommand(excluded.c, "pick")).toBe(0);
+    expect(JSON.parse(excluded.out[0]!)).toMatchObject({ account: b });
+    const outFile = join(home, "chosen.txt");
+    const executed = ctx(["exec", "/bin/sh", "-c", `printf '%s' "$WALKIE_ACCOUNT" > ${outFile}`], { provider: "claude", account: b });
+    expect(await vaultCommand(executed.c, "exec")).toBe(0);
+    expect(readFileSync(outFile, "utf8")).toBe(b);
+    const missing = ctx(["exec", "/usr/bin/true"], { provider: "claude", account: "c".repeat(24) });
+    expect(await vaultCommand(missing.c, "exec")).toBe(75);
+    expect(JSON.parse(missing.err[0]!)).toMatchObject({ walkie: "requested_account_unavailable", account: "c".repeat(24) });
+    const excludedExec = ctx(["exec", "/bin/sh", "-c", `printf '%s' "$WALKIE_ACCOUNT" > ${outFile}`], { provider: "claude", exclude: a });
+    expect(await vaultCommand(excludedExec.c, "exec")).toBe(0);
+    expect(readFileSync(outFile, "utf8")).toBe(b);
+    const conflict = ctx(["exec", "/usr/bin/true"], { provider: "claude", account: b, exclude: b });
+    expect(await vaultCommand(conflict.c, "exec")).toBe(75);
+    const until = Date.now() + 3_600_000;
+    const vault = Vault.open(home, { keystore: fileKeyStore(home) });
+    const gen = vault.get(b)?.gen;
+    vault.close();
+    writeFileSync(join(home, "account-marks.json"), JSON.stringify({ v: 1, marks: { [b]: { state: "exhausted", until, at: Date.now() - 1_000, reason: "five_hour", gen } } }));
+    const exhausted = ctx(["exec", "/usr/bin/true"], { provider: "claude", account: b });
+    expect(await vaultCommand(exhausted.c, "exec")).toBe(75);
+    const exhaustedPick = ctx(["pick"], { provider: "claude", account: b }, true);
+    expect(await vaultCommand(exhaustedPick.c, "pick")).toBe(75);
+    expect(JSON.parse(exhaustedPick.out[0]!)).toMatchObject({ account: null, waiting_until: until });
+    await expect(vaultCommand(ctx(["pick"], { provider: "claude", exclude: "" }).c, "pick")).rejects.toThrow(/24-hex/);
+    const normal = ctx(["pick"], { provider: "claude" }, true);
+    expect(await vaultCommand(normal.c, "pick")).toBe(0);
+    expect(JSON.parse(normal.out[0]!)).toMatchObject({ account: a, selection_rule: "own_first_ranked", ranking: { tier: 1, score: 0, weekly_reset: null } });
+  });
   test("pick --json names the account; exec runs the command on it (token in its environment) and releases the lease", async () => {
     const v = Vault.open(home, { keystore: fileKeyStore(home) });
     await v.addClaude({ id: "a".repeat(24), label: "al***@ex***.com", plan: null, token: TOKEN, linked: false });
@@ -239,10 +288,11 @@ describe("RESET-CLOCK-1 / COMPANY POOL at the command line", () => {
     const v = Vault.open(home, { keystore: fileKeyStore(home) });
     await v.addClaude({ id: "a".repeat(24), label: "al***@ex***.com", plan: null, token: TOKEN, linked: false });
     await v.addClaude({ id: "b".repeat(24), label: "bo***@ex***.com", plan: null, token: TOKEN.replace("FAKE", "FAKF"), linked: false });
+    const gens = new Map(["a".repeat(24), "b".repeat(24)].map((id) => [id, v.get(id)?.gen]));
     v.close();
     const now = Date.now();
     const clock = (resetsIn: number) => [{ kind: "session", scope: null, window_s: 18_000, resets_at: now + resetsIn, observed_at: now - 3_600_000, exhausted: true, source: "api" }];
-    const rec = (id: string, resetsIn: number) => ({ id, provider: "claude", label: "x", plan: null, dir: `vault:${id}`, is_default: false, last_seen: now, reading: null, vault: true, clock: clock(resetsIn) });
+    const rec = (id: string, resetsIn: number) => ({ id, provider: "claude", label: "x", plan: null, dir: `vault:${id}`, is_default: false, last_seen: now, reading: null, vault: true, gen: gens.get(id), clock: clock(resetsIn) });
     writeFileSync(join(home, "accounts.json"), JSON.stringify({ v: 1, records: [rec("a".repeat(24), 5 * 3_600_000), rec("b".repeat(24), 42 * 60_000)] }));
     const p = ctx(["pick"], { provider: "claude" }, true);
     expect(await vaultCommand(p.c, "pick")).toBe(75);

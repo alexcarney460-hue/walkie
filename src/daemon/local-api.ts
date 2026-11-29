@@ -185,6 +185,9 @@ const DASHBOARD_ROUTES: readonly (readonly [string, RegExp])[] = [
   // a credit checkout link (the person pays in Stripe Checkout). Owner machines only (compute/routes.ts).
   ["GET", /^\/v1\/compute\/(?:quotes|state)$/],
   ["POST", /^\/v1\/compute\/(?:rent|stop|credit)$/],
+  // Google account bundled compute (Colab CCUs, GPU/TPU VMs): state + lifecycle controls in the dashboard (exec stays CLI-only).
+  ["GET", /^\/v1\/compute\/google\/state$/],
+  ["POST", /^\/v1\/compute\/google\/(?:start|stop|adopt|keepalive)$/],
 ];
 
 export function dashboardRoute(method: string, path: string): boolean {

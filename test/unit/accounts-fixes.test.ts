@@ -55,15 +55,15 @@ describe("Codex MED 2: no response or exception text in errors (fixed codes only
   });
 });
 
-describe("Opus LOW 6: 401 is a re-login, 403 is not; Retry-After is honoured", () => {
+describe("Opus LOW 6: named 401 is a re-login, 403 is not; Retry-After is honoured", () => {
   const ident = claudeIdentityFrom(fixture("claude.json"))!;
   const deps = (f: ReturnType<typeof fakeFetch>, now: number) => ({ fetch: f.fetch, keychain: noKeychain, now, keychainBlockedUntil: 0 });
 
-  test("401 needs a re-login; 403 is a service error with backoff", async () => {
+  test("named 401 needs a re-login; 403 is a service error with backoff", async () => {
     const home = freshHome();
     const f = fakeFetch();
     const now = Date.now();
-    f.respond.set(USAGE_URLS.claude, () => new Response("{}", { status: 401 }));
+    f.respond.set(USAGE_URLS.claude, () => new Response('{"error":"authentication_failed"}', { status: 401 }));
     const r401 = await pollAccount("claude", login(home, "claude"), ident, null, 0, deps(f, now));
     expect(r401.reading).toMatchObject({ state: "relogin", reason: "login_expired" });
     expect(r401.nextInMs).toBe(RELOGIN_RETRY_MS);
@@ -260,8 +260,7 @@ describe("Codex MED 5 / Opus MED 2: token logins, explicit config dirs and login
     svc.observe([{ agent: "cc-1", runtime: "claude-code" }]);
     await svc.tick();
     const s = svc.snapshot();
-    expect(s.accounts.find((x) => x.id === a.id)?.usage?.windows[0]?.used_pct).toBe(10);
-    expect(s.accounts.find((x) => x.id === a.id)?.agents).toEqual([]);
+    expect(s.accounts.find((x) => x.id === a.id)).toBeUndefined(); // replaced login is no longer a usable row
     const b = s.accounts.find((x) => x.label === "be***@ex***.test")!;
     expect(b.usage?.windows[0]?.used_pct).toBe(77);
     expect(b.agents).toEqual(["cc-1"]);
@@ -279,7 +278,8 @@ describe("Codex MED 5 / Opus MED 2: token logins, explicit config dirs and login
       return usageAt(88)();
     });
     await svc.tick();
-    expect(svc.snapshot().accounts[0]?.usage).toBeNull();
+    expect(svc.snapshot().accounts[0]?.usage?.reason).toBe("reading_now");
+    expect(svc.snapshot().accounts[0]?.usage?.windows).toEqual([]);
   });
 
   test("Kimi: /me is asked on every poll and a changed answer moves the reading to the new account", async () => {
@@ -306,7 +306,7 @@ describe("Codex MED 5 / Opus MED 2: token logins, explicit config dirs and login
     svc.observe([{ agent: "kimi-1", runtime: "kimi" }]);
     s = svc.snapshot();
     expect(s.accounts.find((x) => x.id === z.id)?.agents).toEqual(["kimi-1"]);
-    expect(s.accounts.find((x) => x.id === a.id)?.agents).toEqual([]);
+    expect(s.accounts.find((x) => x.id === a.id)).toBeUndefined();
   });
 });
 
@@ -385,19 +385,66 @@ describe("Codex MED 3 / Opus MED 1: readings stay per reporting node and member"
   const summary = (u: AccountUsage | null, agents: string[] = []): AccountSummary =>
     ({ id: X, provider: "claude", label: "al***@ex***.test", plan: "Max 20x", agents, usage: u, last_seen: NOW - 1_000 });
 
-  function view(peers: Record<string, AccountSummary[]>, self: AccountSummary[] = []) {
+  function view(peers: Record<string, AccountSummary[]>, self: AccountSummary[] = [], offline: string[] = [], selfNode = "k0") {
     const roster = {
       team: null, channels: new Map(),
       members: new Map([member("kira@x", "kira"), member("alice@x", "alice"), member("mal@x", "mallory")]),
       nodes: new Map([node("k0", "kira@x", "kira-mbp"), node("a1", "alice@x", "alice-mbp"), node("a2", "alice@x", "alice-studio"), node("m1", "mal@x", "mal-mbp")]),
     };
-    const core = { roster, nodeId: "k0", accounts: { at: NOW, accounts: self } } as unknown as Core;
+    const core = { roster, nodeId: selfNode, accounts: { at: NOW, accounts: self } } as unknown as Core;
     const sync = {
-      peerState: (id: string) => (peers[id] ? { accounts: { at: NOW, accounts: peers[id] }, skewMs: 0 } : undefined),
-      isOnline: () => true,
+      peerState: (id: string) => (peers[id] ? { accounts: { at: NOW, accounts: peers[id] }, skewMs: 0, lastSeen: NOW - 4 * 60_000 } : undefined),
+      isOnline: (id: string) => !offline.includes(id),
     } as unknown as SyncManager;
     return accountsView(core, sync, NOW);
   }
+
+  test("owner scheduling keeps a fresh reading over an old offline re-login and records offline_since", () => {
+    const valid = usage(NOW - 20 * 60_000, 20);
+    const oldLogin = usage(NOW - 72 * 3_600_000, 0, { state: "relogin", reason: "login_expired", source: "none", windows: [] });
+    const row = view({ a1: [summary(valid)], a2: [summary(oldLogin)] }, [], ["a2"]).find((a) => a.owners[0] === "alice")!;
+    expect(row.usage?.state).toBe("ok");
+    expect(row.usage_host).toBe("alice-mbp");
+    expect(row.machines.find((m) => m.node_id === "a2")?.offline_since).toBe(NOW - 4 * 60_000);
+  });
+
+  test("owner scheduling keeps a windowless exhausted limit over a newer unknown", () => {
+    const hit = usage(NOW - 10 * 60_000, 0, { state: "exhausted", reason: "limit_reached", source: "log", until: NOW + 3_600_000, windows: [] });
+    const unknown = usage(NOW - 60_000, 0, { state: "unknown", reason: "http_error", source: "none", windows: [] });
+    const row = view({ a1: [summary(hit)], a2: [summary(unknown)] }).find((a) => a.owners[0] === "alice")!;
+    expect(row.usage?.state).toBe("exhausted");
+  });
+
+  test("unknown generation order keeps each machine's reading separate and selects the local holder", () => {
+    const hit = usage(NOW - 10 * 60_000, 100, { state: "exhausted", reason: "limit_reached", until: NOW + 3_600_000 });
+    const waiting = usage(NOW - 1_000, 0, { state: "unknown", reason: "reading_now", source: "none", windows: [], until: null });
+    const old = { ...summary(hit), vault: { policy: "local" as const, gen: "aaaa" },
+      clock: [{ kind: "weekly" as const, scope: null, window_s: 604_800, resets_at: NOW + 3_600_000,
+        observed_at: hit.at, exhausted: true, source: "api" as const }] };
+    const replaced = { ...summary(waiting), vault: { policy: "local" as const, gen: "bbbb" }, clock: [] };
+    const remote = view({ a1: [old], a2: [replaced] }).find((a) => a.owners[0] === "alice")!;
+    expect(remote.usage).toBeNull(); // neither generation has an authoritative holder
+    expect(remote.clock ?? []).toEqual([]);
+    expect(remote.machines.find((m) => m.node_id === "a1")?.usage).toEqual(hit);
+    expect(remote.machines.find((m) => m.node_id === "a2")?.usage).toEqual(waiting);
+    const reversed = view({ a1: [replaced], a2: [old] }).find((a) => a.owners[0] === "alice")!;
+    expect(reversed.usage).toBeNull();
+    expect(reversed.clock ?? []).toEqual([]);
+    const legacy = view({ a1: [old], a2: [{ ...replaced, vault: undefined }] }).find((a) => a.owners[0] === "alice")!;
+    expect(legacy.usage).toEqual(hit);
+    const legacyReversed = view({ a1: [{ ...replaced, vault: undefined }], a2: [old] }).find((a) => a.owners[0] === "alice")!;
+    expect(legacyReversed.usage).toEqual(hit);
+    const local = view({ a1: [old] }, [replaced], [], "a2").find((a) => a.owners[0] === "alice")!;
+    expect(local.usage).toEqual(waiting);
+    expect(local.clock ?? []).toEqual([]);
+  });
+
+  test("owner view upgrades the anonymous label from another machine", () => {
+    const anonymous = { ...summary(usage(NOW - 60_000, 20)), label: "Claude account" };
+    const known = summary(usage(NOW - 2 * 60_000, 30));
+    const row = view({ a1: [anonymous], a2: [known] }).find((a) => a.owners[0] === "alice")!;
+    expect(row.label).toBe("al***@ex***.test");
+  });
 
   test("another member reporting the same account id is an unverified claim: separate entry, never the owner's reading", () => {
     const list = view({

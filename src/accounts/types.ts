@@ -50,6 +50,8 @@ export interface Reading {
   at: number;
   state: UsageState;
   reason: UsageReason | null;
+  check_reason?: UsageReason;
+  error_page?: true;
   source: UsageSource;
   windows: AccountWindow[];
   until: number | null;
@@ -57,6 +59,8 @@ export interface Reading {
   until_reported?: true;
   /** Limit resets, when the provider reports them (Codex). */
   resets?: AccountResets;
+  /** Round 8: which credential the meter was read with for a vault account (this machine's own login, or the vault copy). */
+  via?: "direct" | "vault";
 }
 
 export const unknownReading = (at: number, reason: UsageReason, source: Reading["source"] = "none"): Reading =>

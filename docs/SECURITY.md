@@ -2004,7 +2004,8 @@ The provider and approximate region remain observable to a shell user through ha
   can't travel. Peer-sent accounts are also shape-checked (≤ 16 accounts, ≤ 6 windows, percentages 0–100, known
   enums; unknown keys stripped) and dropped when malformed. Readings stay per reporting machine and per member: a
   member reporting another member's account id gets a separate entry marked as an unverified claim and can't change
-  the owner's tile or an agent's chip (which uses its own machine's reading); a reading dated beyond the allowed clock
+  the owner's tile or an agent's chip (which uses its own machine's reading unless another owner machine has a newer
+  measurement and the local reading is measured or rate-limited); a reading dated beyond the allowed clock
   skew is rejected and reset times are capped at the reading + 8 days. For a model, `walkie accounts` (text and
   `--json`) goes through the agent-output contract: rebuilt from an allowlist, labels re-validated, `trust` and the
   reporting node (`reported_by`) on each account, and the text wrapped per account in the §6 wrapper from its
@@ -2199,32 +2200,20 @@ The provider and approximate region remain observable to a shell user through ha
   `"vault_sharing": true` (off by default: the customer default is owner-only). Only Claude setup-tokens move whole (a copied
   Codex login would fight its twin over the refresh token; a Codex login is lent as an access-token copy, see Company pool): `POST /peer/v1/vault/lease` on the owner's machine, over
   the authenticated peer channel (WireGuard; whois login must be a member; the calling node admitted, owned by that
-  login, from its pinned IP), with a 60 s timestamp window and a nonce replay guard. The base is 10 hand-outs per
-  calling node per hour, including older requests without a launcher, local-socket requests (`walkie accounts exec`,
-  the switching shims) and teammate-launched seats on an owner's host. An owner-launched seat on an authenticated
-  machine of that owner may use the local vault holder's configured 10–256 per-node limit, subject to a 256/hour
-  total across that person's borrower nodes at that vault holder (their base requests count toward it too). Once that limit is above 10 it is a bucket of its
-  own, separate from the base, so other requests from the same machine can neither spend it nor shrink it. The first
-  time that separate bucket is created, it is seeded with the owner-launched hand-outs already used in the shared base
-  bucket this hour (a raise from 10 allows the new limit minus those, not a fresh full bucket). Other requests that
-  shared the base bucket do not seed it, and raising a limit that is already above 10 does not refill a bucket that
-  exists. A machine taken off the team while the vault read for its hand-out is in flight does not receive the sealed
-  login: the same refusal as a machine already off the team, and that hand-out is spent. Everything else the hand-out
-  was judged on is judged again when the read returns, as a fresh request would be: a caller made an observer (or no
-  longer lent the account) is refused (`not_allowed`), and so is a hand-out whose owner machine is no longer a member
-  (`not_ready`), whose account was removed (`not_found`), whose Claude token now has too little time left
-  (`expired`), or whose person's 10% reserve a usage reading that arrived meanwhile now covers (`reserved`). An account
-  removed and added again under the same id during the read is a new credential generation: the one read is not
-  handed out (`unavailable`). The limits refill continuously, and revoking and readmitting a machine does not reset
-  them: it continues the cap it left with. Restarting the vault-holder daemon resets its in-memory counters; separate vault holders do
-  not share a counter. The owner machine's seats host relays the signed seat event's launcher, and only to a vault
-  holder whose verified capabilities announce `lease_launcher_v1` (older holders refuse the field). **The raised
-  limit's trust boundary is the owner's OS user on each of the owner's machines:** any process running as that user
-  can post a seat request over the local socket (the agent name it gives is only a header), and the daemon signs that
-  request as the owner, so its seat counts as owner-launched. That includes the owner's agents and every same-user
-  seat, a teammate-launched same-user seat among them. A process with a machine's node signing key can also assert a
-  launcher directly. The local lease route refuses a caller-supplied launcher, which keeps `walkie accounts exec` at
-  the base but does not narrow that boundary. The reply is sealed to a one-time X25519 key of the
+  login, from its pinned IP), with a 60 s timestamp window and a nonce replay guard. This vault holder imposes no
+  hand-out rate on its own person's admitted machines, including launcher-less requests. Seats a teammate launched
+  on an owner's machine and requests from other people retain the base 10 per calling node per hour. The requesting
+  machine's local lease route has a 3600-request burst, refilling one per second; older holders may enforce different
+  limits. Probes and usage refreshes have separate limits. A revoked or removed machine is refused, including if it
+  loses admission during a vault read. Everything else the hand-out was judged on is checked again when the read
+  returns, including account policy, credential generation, expiry and the borrower's reserve. Revoking and readmitting
+  a limited node does not reset its bucket; a vault-holder restart does. A probe has no launcher, so readiness on an own
+  machine does not guarantee a teammate-launched seat has room in its base bucket. SeatsHost relays the signed seat
+  event's launcher only to a holder advertising `lease_launcher_v1`. A process running as the owner's OS user can
+  create an owner-signed seat request, including from a same-user teammate seat, or request a lease without a launcher;
+  a process with the node signing key can assert a launcher directly. The local lease route rejects a caller-supplied
+  launcher. The owner's OS user and machine signing key remain the trust boundary. The reply is sealed
+  to a one-time X25519 key of the
   requesting daemon (HKDF-SHA256, AES-256-GCM, bound to the
   account and both node ids). The requester never stores it: its daemon returns it over the unix socket to the
   wrapper, which writes it to the session's fd 3. The owner's log records each hand-out and refusal (account id,
@@ -2232,6 +2221,11 @@ The provider and approximate region remain observable to a shell user through ha
   token's whole lifetime** (up to a year): anything running as that user on that machine can copy it while the session
   runs, and nothing Sqwakie does later (removing the account, turning sharing off) takes it back — only revoking the
   setup-token at the provider does. `vault_sharing` is read at every hand-out, so turning it off stops new ones at once.
+  A failed Codex renewal is stored locally against its credential generation and advertised as a boolean on that
+  holder's account snapshot. Upgraded pickers skip that holder, not other healthy holders of the account. A successful
+  renewal with enough access lifetime or a replacement credential clears the hold. Older peers ignore the flag, and
+  an unreadable, malformed or unwritable local state file can lose it on restart; neither the file nor the snapshot
+  contains credentials or error text.
   *Company pool (RESET-CLOCK-1; Alex 2026-09-27: "Team setting, on for us").* A TEAM setting, OFF by default: an
   owner (the person, or the owner's agent — agent setup is allowed by design) runs `walkie accounts pool on|off`; the
   setting travels on the owner machine's accounts snapshot, every machine takes the newest OWNER setting it has seen
@@ -2444,9 +2438,11 @@ The provider and approximate region remain observable to a shell user through ha
   is held (`future_ts`) on every peer, expires from the hold after 24 h and is pulled again (peers resume pulls past
   the held row, so the origin isn't re-fetched every round). Nothing it says is lost, but nothing is shown either.
   The authority is exempt (its entries apply whatever their `ts`). `walkie doctor` reports clock skew above 5 s.
-- **Durability**: a transaction that writes an event this node signed commits with `synchronous=FULL` (on disk before
-  it is acknowledged or pushed), so a power cut can't make the node reuse a sequence number its peers already hold
-  under different content. Peers' events and verdicts commit with `NORMAL`: a lost one is pulled again.
+- **Durability**: a transaction that writes an event this node signed commits with `synchronous=NORMAL` and
+  `fullfsync` off, so the commit does not fsync on the daemon thread (that fsync stalled the process for seconds
+  when the disk was busy). Peers are told only after a WAL fsync on a background thread. A power cut before that
+  fsync loses the event locally and nowhere else, so the node does not reuse the sequence number for different
+  content peers already hold. Peers' events and verdicts were already `NORMAL`: a lost one is pulled again.
 - **Plan limits are enforced by the authority's daemon only, at emit time** (soft enforcement by design): a modified
   authority binary can ignore them, and every node still accepts what it signs, because plans never enter validity.
   The vendor-key trust is what licensing rests on: a leak of the private signing key (`~/keys/…`, the site's

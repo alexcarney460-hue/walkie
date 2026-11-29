@@ -12,7 +12,8 @@ import type { AccountResets, AccountWindow } from "../../protocol/accounts.ts";
 import { getUsageJson, USAGE_URLS, type FetchLike } from "../http.ts";
 import { tailText } from "../tail.ts";
 import { accountId, maskEmail, titlePlan } from "../mask.ts";
-import type { AccessToken, Identity, Login, Reading } from "../types.ts";
+import { unknownReading, type AccessToken, type Identity, type Login, type Reading } from "../types.ts";
+import { namedAccountRefusal } from "../refusal.ts";
 import { kindForSeconds, num, readingFrom, toMs, window } from "../windows.ts";
 import { inferredVaultHome, readVaultCredential } from "../vault/vault-path.ts";
 
@@ -55,6 +56,9 @@ function readAuth(login: Login, refusal: (reason: string) => void = () => undefi
 export function codexIdentityFrom(auth: unknown): Identity | null {
   const a = Auth.safeParse(auth);
   if (!a.success || !a.data.tokens?.account_id) return null;
+  // Borrowed access-only lease copies carry a synthetic unsigned `.lease` id_token with email/sub stripped:
+  // never treat them as a distinct local account or borrower daemons create phantom "ChatGPT account" ghosts.
+  if (typeof a.data.tokens.id_token === "string" && a.data.tokens.id_token.endsWith(".lease")) return null;
   const claims = jwtClaims(a.data.tokens.id_token) ?? {};
   const oa = (claims["https://api.openai.com/auth"] ?? {}) as Record<string, unknown>;
   const user = typeof oa.chatgpt_user_id === "string" ? oa.chatgpt_user_id : typeof claims.sub === "string" ? claims.sub : "";
@@ -137,10 +141,12 @@ export function parseCodexUsage(body: unknown, at: number): Reading {
   return resets ? { ...reading, resets } : reading;
 }
 
-export async function fetchCodexUsage(fetchFn: FetchLike, token: AccessToken, at: number): Promise<Reading> {
+export async function fetchCodexUsage(fetchFn: FetchLike, token: AccessToken, at: number, onLabel?: (label: string) => void): Promise<Reading> {
   const body = await getUsageJson(fetchFn, USAGE_URLS.codex, {
     Authorization: `Bearer ${token.value}`, "ChatGPT-Account-Id": token.accountId ?? "",
   }, token.value);
+  const label = maskEmail(body && typeof body === "object" ? (body as Record<string, unknown>).email : null);
+  if (label) onLabel?.(label);
   return parseCodexUsage(body, at);
 }
 
@@ -181,6 +187,27 @@ export function parseCodexSessionTail(text: string): Reading | null {
   return null;
 }
 
+/** A direct Codex run can fail before any usage reading; its session log still names a confirmed login refusal. */
+export const confirmedCodexRefusal = (message: string): boolean => namedAccountRefusal("codex", message);
+
+function parseCodexSessionRefusal(text: string): Reading | null {
+  for (const line of text.split("\n").reverse()) {
+    if (!line.includes('"task_complete"') && !line.includes('"turn_aborted"')) continue;
+    try {
+      const event = JSON.parse(line) as { timestamp?: unknown; type?: unknown; payload?: { type?: unknown; error?: unknown } };
+      if (event.type !== "event_msg" || (event.payload?.type !== "task_complete" && event.payload?.type !== "turn_aborted")) continue;
+      const error = event.payload.error;
+      if (!error || typeof error !== "object") continue;
+      const detail = error as { codex_error_info?: unknown; status?: unknown; message?: unknown };
+      const message = typeof detail.message === "string" ? detail.message : "";
+      if (!confirmedCodexRefusal(message)) continue;
+      const at = toMs(event.timestamp);
+      if (at !== null) return { ...unknownReading(at, "login_expired"), state: "relogin", source: "session" };
+    } catch { /* partial line at the cut */ }
+  }
+  return null;
+}
+
 const TAIL_BYTES = 256 * 1024;
 
 
@@ -188,9 +215,17 @@ function dayDir(root: string, d: Date): string {
   return join(root, String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0"));
 }
 
+export function sessionBornAfterAuth(bornAt: number, authAt: number): boolean {
+  return bornAt > authAt;
+}
+
 /** The freshest rate-limit reading in today's or yesterday's session files (newest file first). */
 export function passiveCodexReading(login: Login, now: number): Reading | null {
   const root = join(login.dir, "sessions");
+  // Session files created before this auth.json can belong to a previous login in the same CODEX_HOME.
+  // A later access-token refresh can make this conservative, but cannot attribute an old account's usage.
+  let credentialAt: number;
+  try { credentialAt = statSync(join(login.dir, "auth.json")).mtimeMs; } catch { return null; }
   const files: { path: string; mtime: number }[] = [];
   for (const d of [new Date(now), new Date(now - 86_400_000)]) {
     const dir = dayDir(root, d);
@@ -198,14 +233,20 @@ export function passiveCodexReading(login: Login, now: number): Reading | null {
     for (const name of readdirSync(dir)) {
       if (!name.startsWith("rollout-") || !name.endsWith(".jsonl")) continue;
       const path = join(dir, name);
-      try { files.push({ path, mtime: statSync(path).mtimeMs }); } catch { /* removed meanwhile */ }
+      try {
+        const st = statSync(path);
+        if (sessionBornAfterAuth(st.birthtimeMs, credentialAt)) files.push({ path, mtime: st.mtimeMs });
+      } catch { /* removed meanwhile */ }
     }
   }
   files.sort((a, b) => b.mtime - a.mtime);
   for (const f of files.slice(0, 5)) {
     try {
-      const r = parseCodexSessionTail(tailText(f.path, TAIL_BYTES));
-      if (r) return r;
+      const tail = tailText(f.path, TAIL_BYTES);
+      const refusal = parseCodexSessionRefusal(tail);
+      const reading = parseCodexSessionTail(tail);
+      if (refusal && (!reading || refusal.at >= reading.at)) return refusal;
+      if (reading) return reading;
     } catch { /* unreadable: next */ }
   }
   return null;

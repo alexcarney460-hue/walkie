@@ -106,8 +106,8 @@ team
   ssh status [--wait] [--json]             is owner SSH ready here: server on, owner key installed, tunnel open (--wait: up to a minute)
 switching accounts at usage limits (your own logins, in this machine's encrypted vault)
   claude [args…] · codex [args…]           the real CLI, same terminal, resumed on an account with room at a limit
-  accounts add claude|codex|kimi           store a login (claude: setup-token; codex/kimi: device login)
-           [--account <id>] [--email you@x.com] [--plan <name>] [--region global|mainland-cn for kimi]
+  accounts add claude|codex|kimi|google    store a login (claude: setup-token; codex/kimi: device login; google: --login or import colab-cli token)
+           [--account <id>] [--email you@x.com] [--plan <name>] [--region global|mainland-cn for kimi] [--login|--token-file f for google]
   accounts import [--provider claude|codex] [--yes]   import tracked logins on this machine into the vault
   accounts auto-import on|off             let the daemon import new local logins automatically (person-only; off by default)
   accounts vault [--json]                  the vault: accounts, policy, sessions on each
@@ -120,11 +120,11 @@ switching accounts at usage limits (your own logins, in this machine's encrypted
   accounts promote <account>               make this machine's own login of it the one teammates lease from
   accounts --all [--json]                  every machine's accounts: window, used %, reset time, who uses what now
   accounts split [--provider p] [--caps host=n,…] [--json]   suggest seats per login per machine
-  accounts pick --provider claude|codex [--model m] [--json]    the account a new session would get (exit 75: none)
-  accounts exec --provider claude|codex -- <command…>           run a command (a headless launcher) on the picked account
+  accounts pick --provider claude|codex [--model m] [--account id] [--exclude id] [--json]   choose an account (exit 75: none)
+  accounts exec --provider claude|codex [--account id] [--exclude id] -- <command…>           run a command on the chosen account
   accounts shims install|uninstall [--profile]                   make every claude / codex switch (PATH shims)
   accounts allow-proxy on|off              keep HTTP(S)_PROXY for credentialed sessions (off: removed)
-  accounts lease-limit [10..256]           local owner: owner-launched hand-outs/node/hour (default 10); teammate seats stay at 10
+  accounts lease-limit                     show hand-out limits for own and teammate machines
   team authority <machine>                 move roster authority to another owner machine
   team role <handle> <role>                owner: change a member's role (owner|member|observer|removed)
   team offboard <handle> --plan|--apply    what removal will and will not do (--plan), or suspend then remove
@@ -349,6 +349,13 @@ compute (rent machines for your team's agents: prepaid credit used per minute, s
   compute stop <id|all> [--yes]            stop and wipe (unused credit stays until it expires, 60 days after purchase)
   compute credit [buy 50|200|1000]         balance, burn per hour and hours left · buy credit (Stripe Checkout)
   compute handover object                  object to a pending handover of the team's compute account
+  compute google status|list [--json]      Google accounts' Colab CCUs, burn rate, eligible GPUs/TPUs and active VMs
+  compute google start [--gpu H100|A100|L4|G4|T4 | --tpu v6e1|v5e1] [--name n] [--account id] [--idle min] [--yes]
+                                           launch a Colab VM on the highest-CCU eligible Google account (auto-failover + idle stop)
+  compute google stop <name|endpoint|all> [--include-external] [--yes]   stop Colab VMs (all = managed only by default)
+  compute google adopt [endpoint] [--name n] [--idle min] [--sync-colab-cli]   adopt live/orphaned VMs into keep-alive
+  compute google keepalive <name|endpoint> [--idle min]   ping keep-alive and reset idle auto-stop clock
+  compute google exec <name|endpoint> (--code '...' | --file x.py | -) [--timeout s]   run Python on any Google account's VM
 artifacts
   share <file> [#chan] [--note text] [--thread id]   share a file (≤25 MB, content-addressed)
   fetch <hash> [-o path]                   fetch an artifact (from peers if needed)

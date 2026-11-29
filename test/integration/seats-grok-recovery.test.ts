@@ -54,6 +54,7 @@ test("restart preserves grok-home when the saved runtime is unknown", async () =
   try {
     await node.start();
     expect(existsSync(join(grokHome, "fixture.txt"))).toBe(true);
+    await node.d.log.flush?.();
     const entries = readFileSync(node.d.paths.log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
     expect(entries.find((entry) => entry.msg === "seats_unknown_runtime_home_preserved"))
       .toMatchObject({ dir: seatDir, home: grokHome });
