@@ -26,6 +26,8 @@ globalThis.onmessage = async (event: MessageEvent<Request>) => {
       case "claudeTranscript": value = files.claudeTranscript(args[0] as string, args[1] as string | undefined, args[2] as string, args[3] as number); break;
       case "openFile": value = files.openFile(args[0] as string); break;
       case "kimiFile": value = files.kimiFile(args[0] as string, args[1] as string); break;
+      case "agyTranscript": value = files.agyTranscript(args[0] as string, args[1] as string); break;
+      case "agySummary": value = files.agySummary(args[0] as string, args[1] as string); break;
       case "read": value = files.read(args[0] as string, args[1] as Parameters<SessionFiles["read"]>[1], args[2] as string); break;
       case "subagentsMtime": value = files.subagentsMtime(args[0] as string); break;
       case "firstPrompt": value = files.firstPrompt(args[0] as string, args[1] as Parameters<SessionFiles["firstPrompt"]>[1]); break;

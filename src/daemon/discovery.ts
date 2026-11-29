@@ -34,8 +34,9 @@ import { ACTIVITY_PHRASES, type StatusProvenance } from "../protocol/status-proj
 import { walkieHome } from "../client/index.ts";
 import { IDLE_ARCHIVE_MS, OFFLINE_GRACE_MS } from "../protocol/agent-roster.ts";
 import { isSeatAgent } from "../protocol/seats.ts";
+import { cleanSubagentType, MAX_SUBAGENTS_PER_PARENT, shareableSubagentType, subagentName } from "../protocol/subagents.ts";
 import type { BodyOf } from "../protocol/schemas.ts";
-import { CPU_BUSY_RATIO, CpuTracker, judge, SESSION_ID_RE, titleOf, type FileKind, type TailInfo } from "./activity.ts";
+import { CPU_BUSY_RATIO, CpuTracker, judge, SESSION_ID_RE, titleOf, type AgyConversationSummary, type AgySubagentSummary, type FileKind, type TailInfo } from "./activity.ts";
 import { agentStatus } from "./agent-table.ts";
 import { DiscoveryFiles, LOOKUP_FAILED, type HookState } from "./discovery-files.ts";
 import type { Core } from "./core.ts";
@@ -197,6 +198,9 @@ export interface DiscoveredAgent {
   activity?: SeenActivity;
   /** ACCOUNTS-2: the vault account a Sqwakie wrapper launched this session on (its WALKIE_ACCOUNT; an id, not a secret). */
   account?: string;
+  /** Sub-agent parent name & type (Antigravity CLI child conversations). */
+  parent?: string;
+  subagent_type?: string;
 }
 
 const SESSION_VARS = ["WALKIE_AGENT", "CLAUDE_CODE_SESSION_ID", "KIMI_SESSION_ID", "GROK_SESSION_ID"] as const;
@@ -222,6 +226,8 @@ async function envNamesOf(provider: ProcessProvider, pids: readonly number[], na
 const NON_AGENT_PARENT = /claude-mem|thedotmack\/.*worker-service/;
 
 const ROLLOUT_RE = /rollout-[^/]*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+const AGY_PRESENCE_RE = /^(.*\/antigravity[^/]*)\/presence\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i;
+const AGY_CONV_RE = /^(.*\/antigravity[^/]*)\/conversations\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.db$/i;
 
 /** Which agent runtime a process is, from its executable (never its environment, which children inherit). */
 export { runtimeOf } from "./agent-procs.ts";
@@ -271,8 +277,15 @@ function renamedPlaceholder(name: string, keys: ReadonlySet<string>, next: Reado
   return [...keys].every((key) => [...next.values()].some((named) => named.has(key)));
 }
 
-function keysStillRunning(keys: ReadonlySet<string>, running: ReadonlySet<string>): boolean {
-  for (const key of keys) if (running.has(key)) return true;
+function keysStillRunning(keys: ReadonlySet<string>, running: ReadonlySet<string>, unexamined?: ReadonlySet<string>): boolean {
+  for (const key of keys) {
+    if (running.has(key)) return true;
+    const subAt = key.indexOf(":sub:");
+    if (subAt > 0 && unexamined) {
+      const parentKey = key.slice(0, subAt);
+      if (running.has(parentKey) && unexamined.has(parentKey)) return true;
+    }
+  }
   return false;
 }
 
@@ -299,6 +312,8 @@ interface Entry {
   fileRetryAt?: number; fileRetryDelayMs?: number;
   /** Kimi (AGENT-SEE-1): when its session was last looked for, and the session's wire.jsonl and sessions directory. */
   kimiAt?: number; kimiPath?: string; kimiRoot?: string;
+  /** Antigravity CLI (`agy`): appDataDir (e.g. ~/.gemini/antigravity-cli), last lock check, and active subagents. */
+  agyDir?: string; agyCheckedAt?: number; agySubagents?: DiscoveredAgent[]; agyActiveSubs?: AgySubagentSummary[];
   /** The last verdict, and when the session file was last read (a read that fails later keeps the verdict for a while). */
   seen?: SeenActivity; readAt?: number;
   lastBusyAt?: number; title?: string;
@@ -601,8 +616,15 @@ export class AgentDiscovery {
       });
     }
     const completed = new Set<string>();
+    const collectFound = (): DiscoveredAgent[] => candidates.flatMap(({ p }) => {
+      const key = `${p.pid}:${p.startedAt ?? 0}`;
+      const row = out.get(key);
+      if (!row) return [];
+      const subs = this.cache.get(key)?.agySubagents;
+      return subs?.length ? [row, ...subs] : [row];
+    });
     onPartial?.(() => ({
-      found: candidates.flatMap(({ p }) => { const row = out.get(`${p.pid}:${p.startedAt ?? 0}`); return row ? [row] : []; }),
+      found: collectFound(),
       unexamined: new Set(candidates.map(({ p }) => `${p.pid}:${p.startedAt ?? 0}`).filter((key) => !completed.has(key))),
     }));
     const examine = async ({ p, rt, kind }: { p: ProcRow; rt: AgentRuntime; kind: AgentKind },
@@ -636,6 +658,8 @@ export class AgentDiscovery {
         ...(session && rt === "codex" ? { CODEX_THREAD_ID: session } : {}),
         ...(session && rt === "kimi" ? { KIMI_SESSION_ID: session } : {}),
         ...(session && rt === "grok" ? { GROK_SESSION_ID: session } : {}),
+        ...(session && rt === "gemini" && entry.agyDir ? { ANTIGRAVITY_CONVERSATION_ID: session } : {}),
+        ...(session && rt === "gemini" && !entry.agyDir ? { GEMINI_SESSION_ID: session } : {}),
       };
       const hermesProfile = rt === "hermes" ? hermesProfileOf(p.command) : null;
       const fallback = pidName(rt, p.pid);
@@ -677,6 +701,12 @@ export class AgentDiscovery {
         activity,
       };
       entry.discovered = discovered;
+      if (rt === "gemini" && entry.agyDir && entry.agyActiveSubs?.length) {
+        entry.agySubagents = await this.buildAgySubagents(agent, p, key, entry, activity.model, usedFiles, now, deadline, active);
+        if (!active()) return;
+      } else {
+        entry.agySubagents = undefined;
+      }
       out.set(key, discovered);
       completed.add(key);
     };
@@ -719,10 +749,7 @@ export class AgentDiscovery {
     }
     if (queue.length) this.warnScan("agent_discovery_budget_exhausted", { unexamined: queue.length, budget_ms: this.scanBudgetMs });
     await this.files.retain(usedFiles, deadline);
-    return candidates.flatMap(({ p }) => {
-      const a = out.get(`${p.pid}:${p.startedAt ?? 0}`);
-      return a ? [a] : [];
-    });
+    return collectFound();
   }
 
   /**
@@ -780,6 +807,8 @@ export class AgentDiscovery {
   /** The session's file (transcript / rollout) and CPU, judged (activity.ts), with the idle hysteresis. */
   private async activityOf(p: ProcRow, rt: AgentRuntime, session: string | undefined, login: string | undefined, entry: Entry, now: number, used: Set<string>, deadline: number, headless = false, active: () => boolean = () => true): Promise<SeenActivity> {
     let kind: FileKind = "other";
+    let agySummary: AgyConversationSummary | null = null;
+    entry.agyActiveSubs = undefined;
     if (rt === "claude-code" && session) {
       kind = "claude";
       const file = await this.files.claudeTranscript(login ?? this.claudeDir, entry.cwdAbs, session, now, deadline);
@@ -787,6 +816,20 @@ export class AgentDiscovery {
       entry.file = file;
     } else if (rt === "codex") {
       kind = "codex";
+    } else if (rt === "gemini" && entry.agyDir && session) {
+      kind = "agy";
+      const [file, summary] = await Promise.all([
+        this.files.agyTranscript(entry.agyDir, session, deadline),
+        this.files.agySummary(entry.agyDir, session, deadline),
+      ]);
+      if (!active()) return entry.seen ?? { working: false };
+      entry.file = file;
+      agySummary = summary;
+      if (summary) {
+        entry.agyActiveSubs = summary.subagents
+          .filter((s) => !s.killed && (s.status === "CASCADE_RUN_STATUS_RUNNING" || s.notFullyIdle))
+          .slice(0, MAX_SUBAGENTS_PER_PARENT);
+      }
     } else if (rt === "kimi") {
       // The session's wire.jsonl, found on disk by its directory and start (kimi-sessions.ts; Kimi holds no file open),
       // re-validated every scan (this user's regular file, inside the sessions directory).
@@ -825,20 +868,31 @@ export class AgentDiscovery {
         if (sub !== null && sub > (fileAt ?? 0)) fileAt = sub;
       }
     }
+    const agyActiveSubs = entry.agyActiveSubs ?? [];
+    const agyRunning = !!agySummary && !agySummary.killed
+      && (agySummary.status === "CASCADE_RUN_STATUS_RUNNING" || agySummary.notFullyIdle || agyActiveSubs.length > 0);
+    if (agySummary) {
+      const agyMod = Math.max(
+        agySummary.modifiedAt ?? 0,
+        ...agyActiveSubs.map((s) => s.modifiedAt ?? 0),
+        agyRunning ? now : 0,
+      );
+      if (agyMod > (fileAt ?? 0)) fileAt = agyMod;
+    }
     entry.fileAt = fileAt;
     // A tool still running (Codex r2 #6 / r3 #3): a tool call with no result after it in the transcript / rollout, and
     // the session process alive (it is: it is being scanned). A long MCP call or a poll of an older command writes
     // nothing for minutes and starts no process; it is still work.
     // A session file read before that can't be read now (a transient failure, Codex p8 #4): the last verdict stands, for
     // at most READ_FAIL_HOLD_MS; never a change of state on missing evidence.
-    if (!read && entry.seen && entry.readAt !== undefined && now - entry.readAt < READ_FAIL_HOLD_MS) return entry.seen;
-    if (read) entry.readAt = now;
-    const pending = !!info.toolRunning && !info.unknown && read !== null;
-    const judged = judge(now, fileAt, info.midTurn, entry.lastBusyAt ?? null, !!read);
+    if (!read && !agySummary && entry.seen && entry.readAt !== undefined && now - entry.readAt < READ_FAIL_HOLD_MS) return entry.seen;
+    if (read || agySummary) entry.readAt = now;
+    const pending = (!!info.toolRunning && !info.unknown && read !== null) || agyRunning;
+    const judged = judge(now, fileAt, info.midTurn, entry.lastBusyAt ?? null, !!(read || agySummary));
     // AGENT-SEE-1 liveness (Codex p8 #6): a headless run (`-p`, `exec`, no terminal) exists only to do its one job, so
     // while it runs and has no session file to judge by, it is working. An interactive session without one is judged
     // by its CPU (MISSION-1): it may sit at its prompt, waiting for its person. A hook's own state still wins (decide).
-    const live = headless && !read && entry.readAt === undefined;
+    const live = headless && !read && !agySummary && entry.readAt === undefined;
     const v = pending || live ? { ...judged, working: true } : judged;
     // Hysteresis (Opus 8): working turns idle only after IDLE_SCANS idle scans and IDLE_HOLD_MS without activity.
     entry.idleScans = v.working ? 0 : (entry.idleScans ?? 0) + 1;
@@ -847,25 +901,74 @@ export class AgentDiscovery {
     const working = v.working || holding;
     entry.reported = working;
     if (this.share.prompts) {
-      const title = titleOf(info.prompt) ?? (entry.title === undefined && path ? titleOf(await this.files.firstPrompt(path, kind, deadline)) : undefined);
+      const summaryTitle = agySummary?.title ? titleOf(agySummary.title) : undefined;
+      const title = summaryTitle ?? titleOf(info.prompt) ?? (entry.title === undefined && path ? titleOf(await this.files.firstPrompt(path, kind, deadline)) : undefined);
       if (!active()) return entry.seen ?? { working: false };
       if (title) entry.title = title;
       else if (entry.title === undefined) entry.title = "";
     }
+    const step = agySummary && agySummary.status !== "CASCADE_RUN_STATUS_RUNNING" && agyActiveSubs.length > 0
+      ? "Waiting on a subagent"
+      : info.step;
     const seen: SeenActivity = {
       working,
       ...(v.lastActiveAt !== null ? { last_active_at: Math.round(v.lastActiveAt) } : {}),
       ...(fileAt !== null ? { file_active_at: Math.round(fileAt) } : {}),
-      ...(read ? { file: true as const } : {}),
-      ...(info.toolRunning ? { tool_running: true as const } : {}),
+      ...(read || agySummary ? { file: true as const } : {}),
+      ...(info.toolRunning || agyRunning ? { tool_running: true as const } : {}),
       ...(pending ? { pending: true as const } : {}),
       ...(info.unknown ? { unknown: true as const } : {}),
-      ...(info.step ? { step: info.step } : {}),
+      ...(step ? { step } : {}),
       ...(info.model ? { model: info.model } : {}),
       ...(this.share.prompts && entry.title ? { title: entry.title } : {}),
     };
     entry.seen = seen;
     return seen;
+  }
+
+  /** Build DiscoveredAgent rows for active Antigravity CLI child subagents under their parent session. */
+  private async buildAgySubagents(
+    parentAgent: string, p: ProcRow, parentKey: string, entry: Entry, parentModel: string | undefined,
+    used: Set<string>, now: number, deadline: number, active: () => boolean,
+  ): Promise<DiscoveredAgent[]> {
+    const dir = entry.agyDir;
+    const subs = entry.agyActiveSubs;
+    if (!dir || !subs?.length) return [];
+    const out: DiscoveredAgent[] = [];
+    for (const s of subs) {
+      if (!active() || Date.now() >= deadline) break;
+      const name = subagentName(parentAgent, s.id);
+      if (!name) continue;
+      const subPath = await this.files.agyTranscript(dir, s.id, deadline);
+      if (!active()) return out;
+      const subRead = subPath ? await this.files.readAsync(subPath, "agy", entry.cwdAbs ?? "", deadline) : null;
+      if (!active()) return out;
+      if (subPath && subRead) used.add(subPath);
+      const subType = shareableSubagentType(cleanSubagentType(s.agentName) ?? "self", this.share.prompts);
+      const subTitle = this.share.prompts ? titleOf(s.title || subRead?.info.prompt) : undefined;
+      const lastAt = Math.max(subRead?.mtime ?? 0, s.modifiedAt ?? 0, now);
+      const model = subRead?.info.model ?? parentModel;
+      out.push({
+        agent: name, runtime: "gemini", pid: p.pid,
+        key: `${parentKey}:sub:${s.id}`,
+        parent: parentAgent, subagent_type: subType,
+        session: s.id.slice(0, 80),
+        ...(p.startedAt ? { started_at: p.startedAt } : {}),
+        ...(entry.ctx ? { repo: (entry.ctx.repo ?? basename(entry.cwdAbs ?? "")).slice(0, 120) } : {}),
+        ...(entry.ctx?.branch ? { branch: entry.ctx.branch.slice(0, 120) } : {}),
+        ...(entry.ctx?.cwd ? { cwd: entry.ctx.cwd.slice(0, 300) } : {}),
+        activity: {
+          working: true,
+          last_active_at: Math.round(lastAt),
+          ...(subRead ? { file: true as const, file_active_at: Math.round(subRead.mtime) } : {}),
+          tool_running: true, pending: true,
+          step: subRead?.info.step ?? "Sub-agent started",
+          ...(model ? { model } : {}),
+          ...(subTitle ? { title: subTitle } : {}),
+        },
+      });
+    }
+    return out;
   }
 
   private async sessionOf(p: ProcRow, rt: AgentRuntime, kid: Record<string, string> | undefined, entry: Entry, login: string | undefined,
@@ -883,7 +986,33 @@ export class AgentDiscovery {
     }
     if (rt === "kimi") return valid(kid?.KIMI_SESSION_ID) ?? entry.thread;
     if (rt === "grok") return valid(kid?.GROK_SESSION_ID);
-    if (rt === "gemini" || rt === "opencode" || rt === "hermes") return undefined;
+    if (rt === "gemini") {
+      const now = this.now();
+      if (!entry.thread || !entry.agyDir || now - (entry.agyCheckedAt ?? 0) >= CWD_REFRESH_MS) {
+        const open = await readWithin<string[] | null>(this.provider.openFiles(p.pid), null).catch((): null => null);
+        if (!active()) return undefined;
+        if (open !== null) {
+          entry.agyCheckedAt = now;
+          const presence = open.find((f) => AGY_PRESENCE_RE.test(f));
+          const match = (presence && AGY_PRESENCE_RE.exec(presence))
+            ?? (() => { const conv = open.find((f) => AGY_CONV_RE.test(f)); return conv ? AGY_CONV_RE.exec(conv) : null; })();
+          if (match) {
+            const dir = match[1] as string;
+            const cid = match[2] as string;
+            if (entry.thread !== cid || entry.agyDir !== dir) {
+              entry.file = undefined;
+              entry.title = undefined;
+              entry.fileAt = undefined;
+              entry.readAt = undefined;
+            }
+            entry.agyDir = dir;
+            entry.thread = cid;
+          }
+        }
+      }
+      return entry.thread;
+    }
+    if (rt === "opencode" || rt === "hermes") return undefined;
     if (!entry.thread || !entry.file) {
       if (entry.fileRetryAt !== undefined && this.now() < entry.fileRetryAt) return entry.thread;
       // The backoff below is for a file the lookup confirmed missing. A lookup that got no answer (the listing timed out or
@@ -992,8 +1121,8 @@ export class AgentDiscovery {
       if (this.stopped) return;
       if (states !== null) this.hookStates = states;
       trackOp("agent_discovery", () => this.apply(found));
-      // The accounts service knows the logins of Claude, Codex, Kimi and Grok only.
-      try { this.onScan?.(found.filter(isAccountSession)); } catch (err) { this.log.warn("agent_discovery_listener_failed", { err: (err as Error).message }); }
+      // The accounts service knows the logins of top-level Claude, Codex, Kimi, Grok and Google sessions only.
+      try { this.onScan?.(found.filter((a): a is AccountSession => !a.parent && isAccountSession(a))); } catch (err) { this.log.warn("agent_discovery_listener_failed", { err: (err as Error).message }); }
     } catch (err) {
       this.log.warn("agent_discovery_failed", { err: (err as Error).message });
     } finally {
@@ -1057,7 +1186,7 @@ export class AgentDiscovery {
     // lookup must not mark the live session exited.
     for (const [name, keys] of this.live) {
       if (next.has(name)) continue;
-      if (keysStillRunning(keys, this.runningKeys) && !claimedByOtherName(name, keys, next)) { next.set(name, keys); this.keepAlive(name, now); continue; }
+      if (keysStillRunning(keys, this.runningKeys, this.unexamined) && !claimedByOtherName(name, keys, next)) { next.set(name, keys); this.keepAlive(name, now); continue; }
       // A card whose own process is gone stays while a hooked working session of its profile is still live under the
       // census rule that retires rows (hermes-status.ts): a hook after this scan began, or, until ten minutes pass since
       // the last hook, a Hermes process that names the profile or names none.
@@ -1243,6 +1372,7 @@ export class AgentDiscovery {
       ...(title ? { title } : {}), ...(task ? { task } : {}), ...(model ? { model } : {}),
       ...(a.repo ? { repo: a.repo } : {}), ...(a.branch ? { branch: a.branch } : {}), ...(a.cwd ? { cwd: a.cwd } : {}),
       ...(a.session ? { session: a.session } : {}), ...(a.started_at ? { started_at: a.started_at } : {}),
+      ...(a.parent ? { parent: a.parent } : {}), ...(a.subagent_type ? { subagent_type: a.subagent_type } : {}),
       ...(prev?.ask_policy ? { ask_policy: prev.ask_policy } : {}),
     };
   }
@@ -1347,8 +1477,13 @@ export class AgentDiscovery {
       if (now - observed >= IDLE_ARCHIVE_MS) continue;
       if (prev.state === "offline") continue;
       if (prev.parent) {
-        // A sub-agent (WALKIE-MISSION-SUB-1) is no process of its own: it runs as long as its session does. Its session
-        // gone (and seen gone for sure): it ended with it.
+        // A discovery-owned sub-agent (e.g. Antigravity CLI child conversation) not in `alive` has ended.
+        if (this.isOwned(row.agent, row, prev)) {
+          if (this.markOffline(row.agent, false)) n++;
+          continue;
+        }
+        // A hook-reported sub-agent (WALKIE-MISSION-SUB-1) is no process of its own: it runs as long as its session does.
+        // Its session gone (and seen gone for sure): it ended with it.
         const rt = prev.runtime ?? "other";
         if (alive.has(prev.parent) || now - observed < SWEEP_GRACE_MS || !SWEEP_RUNTIMES.has(rt) || unnamed.has(rt) || this.truncated.has(rt)) continue;
         if (this.markOffline(row.agent, false)) n++;

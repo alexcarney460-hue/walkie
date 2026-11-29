@@ -56,6 +56,8 @@ export function resolveAgentName(env: NodeJS.ProcessEnv = process.env, sessionId
   const codex = env.CODEX_THREAD_ID ?? (detectRuntime(env) === "codex" ? sessionId : undefined);
   if (codex) return `codex-${shortId(codex)}`;
   if (env.KIMI_SESSION_ID) return `kimi-${shortId(env.KIMI_SESSION_ID)}`;
+  if (env.ANTIGRAVITY_CONVERSATION_ID) return `agy-${shortId(env.ANTIGRAVITY_CONVERSATION_ID)}`;
+  if (env.GEMINI_SESSION_ID) return `gemini-${shortId(env.GEMINI_SESSION_ID)}`;
   return null;
 }
 

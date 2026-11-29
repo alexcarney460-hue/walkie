@@ -7,6 +7,10 @@ release notes. A pre-release tag (`vX.Y.Z-pre.N`, like this one) is published as
 
 ## Unreleased
 
+## v0.2.0-pre.23
+
+- Antigravity CLI (`agy`) discovery: bind running `agy` processes to their active conversation via `presence/<uuid>.lock` (and `conversations/<uuid>.db` fallback), name sessions `agy-<6>`, parse `transcript.jsonl` for live model/activity/tool-call status, read `conversation_summaries.db` read-only for authoritative live run state (`CASCADE_RUN_STATUS_RUNNING` / `not_fully_idle`), and publish active child subagents as nested `agy-<6>.<12>` cards in Mission Control and `walkie who`.
+
 ## v0.2.0-pre.22
 
 - Google accounts and Colab compute: discover local and vaulted Google accounts, attribute `agy` sessions, monitor live Colab CCU balance/burn rate/GPUs/TPUs/VMs, and manage Colab VMs via `walkie compute google` and the Accounts dashboard.

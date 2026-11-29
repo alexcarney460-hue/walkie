@@ -16,6 +16,7 @@
 // a last record longer than the tail window is read back to its start (Opus 4); and a session file is opened only when
 // its id is a plain id, its path stays inside the config directory's projects, and it is a regular file of this user
 // (Codex 4 / Opus 9).
+import { Database } from "bun:sqlite";
 import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { join, sep } from "node:path";
 import { describeTool, titleFromPrompt } from "../hooks/activity.ts";
@@ -107,7 +108,7 @@ export interface TailInfo {
   prompt?: string;
 }
 
-export type FileKind = "claude" | "codex" | "kimi" | "other";
+export type FileKind = "claude" | "codex" | "kimi" | "agy" | "other";
 
 interface Rec { [k: string]: unknown }
 
@@ -370,6 +371,205 @@ function kimiTail(recs: readonly Rec[], cwd: string, detail: boolean): TailInfo 
   return open > 0 ? { ...info, toolRunning: true, midTurn: true } : info;
 }
 
+// ---- Antigravity CLI (`agy`) -------------------------------------------------------------------------------
+// Each `agy` process holds `<appDataDir>/presence/<conversationId>.lock` open, writes its append-only JSONL
+// transcript to `<appDataDir>/brain/<conversationId>/.system_generated/logs/transcript.jsonl`, and maintains
+// live run states + parent/child subagent relationships in `<appDataDir>/conversation_summaries.db`.
+
+const AGY_TOOL_ALIAS: Readonly<Record<string, string>> = {
+  run_command: "Bash",
+  read_file: "Read",
+  edit_file: "Edit",
+  write_file: "Write",
+  search_web: "WebSearch",
+  invoke_subagent: "Agent",
+  send_message: "Agent",
+  manage_subagents: "Agent",
+  update_steps: "TodoWrite",
+  ask_question: "AskUserQuestion",
+};
+
+function unwrapAgyArg(v: unknown): unknown {
+  if (typeof v !== "string") return v;
+  const t = v.trim();
+  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
+    try { const parsed = JSON.parse(t) as unknown; if (typeof parsed === "string") return parsed; } catch { /* keep raw */ }
+  }
+  return v;
+}
+
+function agyToolInput(name: string, rawArgs: Rec): Rec {
+  const out: Rec = {};
+  for (const [k, v] of Object.entries(rawArgs)) out[k] = unwrapAgyArg(v);
+  if (name === "run_command" && typeof out.CommandLine === "string") out.command = out.CommandLine;
+  if ((name === "read_file" || name === "edit_file" || name === "write_file") && typeof out.Path === "string") out.file_path = out.Path;
+  if (name === "search_web" && typeof out.query === "string") out.query = out.query;
+  return out;
+}
+
+function agyStep(tc: Rec, cwd: string, detail: boolean): string | undefined {
+  const rawName = typeof tc.name === "string" ? tc.name : "";
+  if (!rawName) return undefined;
+  if (rawName === "manage_task") return "Waiting on a command's output";
+  if (rawName === "schedule") return "Waiting";
+  const aliased = AGY_TOOL_ALIAS[rawName] ?? rawName;
+  return describeTool(aliased, agyToolInput(rawName, obj(tc.args)), cwd, detail);
+}
+
+function agyTime(r: Rec): number | undefined {
+  const raw = typeof r.created_at === "string" ? r.created_at : typeof r.timestamp === "string" ? r.timestamp : "";
+  if (!raw) return undefined;
+  const t = Date.parse(raw.includes("T") ? raw : raw.replace(" ", "T"));
+  return Number.isFinite(t) ? t : undefined;
+}
+
+function agyPrompt(r: Rec): string | undefined {
+  if (r.type !== "USER_INPUT" || typeof r.content !== "string") return undefined;
+  const req = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(r.content);
+  const text = req ? (req[1] as string) : r.content.replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gi, "").trim();
+  return promptText(text);
+}
+
+/** Tool calls emitted by `agy` PLANNER_RESPONSE records with fewer GENERIC results since. */
+export function openAgyCalls(recs: readonly Rec[], init: ReadonlySet<string> = new Set()): Set<string> {
+  let pending = init.size;
+  for (const r of recs) {
+    const type = typeof r.type === "string" ? r.type : "";
+    if (type === "USER_INPUT") { pending = 0; continue; }
+    if (type === "PLANNER_RESPONSE") {
+      const calls = Array.isArray(r.tool_calls) ? r.tool_calls.length : 0;
+      if (calls > 0) pending = calls;
+      else if (r.status === "DONE") pending = 0;
+    } else if (type === "GENERIC") {
+      if (r.status === "RUNNING") { if (pending < 1) pending = 1; }
+      else if (pending > 0) pending--;
+    }
+  }
+  const out = new Set<string>();
+  for (let i = 0; i < pending; i++) out.add(`agy-${i}`);
+  return out;
+}
+
+function agyTail(recs: readonly Rec[], cwd: string, detail: boolean): TailInfo {
+  const info: TailInfo = { midTurn: false, newestIsTurn: false };
+  let decided = false;
+  let newest = true;
+  for (let i = recs.length - 1; i >= 0; i--) {
+    const r = recs[i] as Rec;
+    const type = typeof r.type === "string" ? r.type : "";
+    const isTurn = type === "USER_INPUT" || type === "PLANNER_RESPONSE" || type === "GENERIC" || type === "SYSTEM_MESSAGE";
+    if (newest) { info.newestIsTurn = isTurn; newest = false; }
+    if (!isTurn) continue;
+    info.turnSeen = true;
+    if (info.lastTurnAt === undefined) { const t = agyTime(r); if (t !== undefined) info.lastTurnAt = t; }
+    if (!info.model && typeof r.model === "string" && r.model.length > 0 && !r.model.startsWith("<")) {
+      info.model = r.model.slice(0, 60);
+    }
+    if (type === "PLANNER_RESPONSE") {
+      const calls = Array.isArray(r.tool_calls) ? (r.tool_calls as unknown[]).map(obj) : [];
+      if (!decided) {
+        const hasCalls = calls.length > 0;
+        const stillRunning = r.status === "RUNNING";
+        info.midTurn = hasCalls || stillRunning;
+        info.toolRunning = hasCalls;
+        decided = true;
+      }
+      if (!info.step && calls.length > 0) {
+        const last = calls[calls.length - 1] as Rec;
+        info.step = agyStep(last, cwd, detail);
+      }
+    } else if (type === "GENERIC") {
+      if (!decided) {
+        info.midTurn = true;
+        if (r.status === "RUNNING") info.toolRunning = true;
+        decided = true;
+      }
+    } else if (type === "USER_INPUT" || type === "SYSTEM_MESSAGE") {
+      if (!decided) { info.midTurn = true; decided = true; }
+      if (!info.prompt) info.prompt = agyPrompt(r);
+    }
+    if (decided && info.step && info.model && info.prompt && info.lastTurnAt !== undefined) break;
+  }
+  const open = openAgyCalls(recs).size;
+  return open > 0 ? { ...info, toolRunning: true, midTurn: true } : info;
+}
+
+export interface AgySubagentSummary {
+  id: string;
+  status: string;
+  notFullyIdle: boolean;
+  killed: boolean;
+  agentName: string;
+  title: string;
+  modifiedAt: number | null;
+}
+
+export interface AgyConversationSummary {
+  id: string;
+  status: string;
+  notFullyIdle: boolean;
+  killed: boolean;
+  title: string;
+  modifiedAt: number | null;
+  subagents: AgySubagentSummary[];
+}
+
+function parseAgyDbTime(raw: unknown): number | null {
+  if (typeof raw !== "string" || !raw) return null;
+  const ms = Date.parse(raw.includes("T") ? raw : raw.replace(" ", "T"));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Read-only query of Antigravity CLI's `conversation_summaries.db` for one conversation and its direct child
+ * subagents. Checks file ownership and containment inside `agyDir` before opening; closes immediately.
+ */
+export function readAgySummary(agyDir: string, conversationId: string, uid: number | null = process.getuid?.() ?? null): AgyConversationSummary | null {
+  if (!agyDir || !SESSION_ID_RE.test(conversationId)) return null;
+  const dbPath = join(agyDir, "conversation_summaries.db");
+  if (!statFile(dbPath, uid) || !inside(agyDir, dbPath)) return null;
+  let db: Database | null = null;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    db.exec("PRAGMA busy_timeout = 100");
+    type Row = {
+      conversation_id: string; status: string; not_fully_idle: number | boolean; killed: number | boolean;
+      parent_conversation_id: string; agent_name: string; last_modified_time: string; title: string;
+    };
+    const rows = db.query<Row, [string, string]>(
+      `SELECT conversation_id, status, not_fully_idle, killed, parent_conversation_id, agent_name, last_modified_time, title
+       FROM conversation_summaries
+       WHERE conversation_id = ? OR parent_conversation_id = ?`,
+    ).all(conversationId, conversationId);
+    const parent = rows.find((r) => r.conversation_id === conversationId);
+    if (!parent) return null;
+    const subagents: AgySubagentSummary[] = rows
+      .filter((r) => r.conversation_id !== conversationId && r.parent_conversation_id === conversationId && SESSION_ID_RE.test(r.conversation_id))
+      .map((r) => ({
+        id: r.conversation_id,
+        status: String(r.status ?? ""),
+        notFullyIdle: Boolean(r.not_fully_idle),
+        killed: Boolean(r.killed),
+        agentName: String(r.agent_name ?? ""),
+        title: String(r.title ?? ""),
+        modifiedAt: parseAgyDbTime(r.last_modified_time),
+      }));
+    return {
+      id: parent.conversation_id,
+      status: String(parent.status ?? ""),
+      notFullyIdle: Boolean(parent.not_fully_idle),
+      killed: Boolean(parent.killed),
+      title: String(parent.title ?? ""),
+      modifiedAt: parseAgyDbTime(parent.last_modified_time),
+      subagents,
+    };
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
 /**
  * What the end of a session file says. `detail` (share_activity): the activity line is the tool call's redacted text;
  * otherwise a fixed phrase ("Running a command").
@@ -377,7 +577,10 @@ function kimiTail(recs: readonly Rec[], cwd: string, detail: boolean): TailInfo 
 export function parseTail(text: string, kind: FileKind, fromStart = false, cwd = "", detail = false): TailInfo {
   if (kind === "other") return { midTurn: false, newestIsTurn: true };
   const recs = records(text, fromStart);
-  return kind === "claude" ? claudeTail(recs, cwd, detail) : kind === "kimi" ? kimiTail(recs, cwd, detail) : codexTail(recs, detail);
+  if (kind === "claude") return claudeTail(recs, cwd, detail);
+  if (kind === "kimi") return kimiTail(recs, cwd, detail);
+  if (kind === "agy") return agyTail(recs, cwd, detail);
+  return codexTail(recs, detail);
 }
 
 /**
@@ -550,6 +753,21 @@ export class SessionFiles {
     return path;
   }
 
+  /** An Antigravity CLI (`agy`) conversation transcript: `<agyDir>/brain/<cid>/.system_generated/logs/transcript.jsonl`. */
+  agyTranscript(agyDir: string, conversationId: string): string | null {
+    if (!agyDir || !SESSION_ID_RE.test(conversationId)) return null;
+    const brain = join(agyDir, "brain");
+    const file = join(brain, conversationId, ".system_generated", "logs", "transcript.jsonl");
+    if (!statFile(file, this.uid) || !inside(brain, file)) return null;
+    this.roots.set(file, brain);
+    return file;
+  }
+
+  /** Antigravity CLI's read-only conversation summary + child subagents for a live conversation. */
+  agySummary(agyDir: string, conversationId: string): AgyConversationSummary | null {
+    return readAgySummary(agyDir, conversationId, this.uid);
+  }
+
   /** Newest write among a Claude session's subagent transcripts (<project>/<session>/subagents/*.jsonl). */
   subagentsMtime(transcript: string): number | null {
     const dir = join(transcript.replace(/\.jsonl$/, ""), "subagents");
@@ -594,7 +812,12 @@ export class SessionFiles {
    */
   private openCalls(path: string, size: number, kind: FileKind, root?: string): number | null {
     const prev = this.calls.get(path);
-    const track = (recs: Rec[], init: ReadonlySet<string>) => (kind === "claude" ? openClaudeTools(recs, init) : kind === "kimi" ? openKimiCalls(recs, init) : openCodexCalls(recs, init));
+    const track = (recs: Rec[], init: ReadonlySet<string>) => (
+      kind === "claude" ? openClaudeTools(recs, init)
+        : kind === "kimi" ? openKimiCalls(recs, init)
+        : kind === "agy" ? openAgyCalls(recs, init)
+        : openCodexCalls(recs, init)
+    );
     if (prev && size >= prev.parsedTo) {
       // Follow the growth in consecutive chunks from a record boundary, never resetting what is known (Codex r5 #3).
       let at = prev.parsedTo;
@@ -652,6 +875,7 @@ export class SessionFiles {
     for (const r of text ? records(text, true) : []) {
       if (kind === "claude" && claudeKind(r) === "turn-user") prompt = promptText(obj(r.message).content);
       if (kind === "kimi") prompt = kimiPrompt(r);
+      if (kind === "agy") prompt = agyPrompt(r);
       if (kind === "codex" && r.type === "event_msg" && obj(r.payload).type === "user_message") {
         const m = obj(r.payload).message;
         prompt = typeof m === "string" ? m : undefined;
