@@ -16,7 +16,9 @@ import { Vault } from "../../src/accounts/vault/vault.ts";
 import { finalGoogleHome, pendingGoogleHome, removeGoogleHome, writeGoogleVaultFiles } from "../../src/accounts/vault/google-home.ts";
 import { GoogleComputeService } from "../../src/daemon/compute/google-service.ts";
 import { LEGACY_PROVIDERS, splitAccountsSnapshotForPeer, type AccountsSnapshot, type AccountView } from "../../src/protocol/accounts.ts";
-import { computeSummaryLine } from "../../src/protocol/google-compute.ts";
+import { computeSummaryLine, summarizeFleetGoogleGpus, summarizeGoogleGpus, type GoogleComputeState } from "../../src/protocol/google-compute.ts";
+import { renderWho } from "../../src/cli/commands/team.ts";
+import type { AgentView, TeamView } from "../../src/protocol/schemas.ts";
 import { accountViewJson } from "../../src/cli/agent-output.ts";
 import { renderAccounts } from "../../src/cli/commands/accounts.ts";
 import { renderGoogleComputeState, renderGoogleComputeSummary } from "../../src/cli/commands/compute-google.ts";
@@ -635,5 +637,118 @@ describe("MCP walkie_cli allow/refuse policy for compute google", () => {
     expect(cliArgvProblem(["compute", "google", "stop", "all", "--yes"])).toBeNull();
     expect(cliArgvProblem(["compute", "google", "adopt", "--yes"])).toBeNull();
     expect(cliArgvProblem(["compute", "google", "exec", "vm1", "--code", "print(1)"])).toContain("doesn't run");
+  });
+});
+
+describe("Engaged Google GPUs summary, caching, and walkie who rendering", () => {
+  test("summarizeFleetGoogleGpus aggregates local VMs + deduplicated remote fleet Google accounts", () => {
+    const localId = accountId("google", "sub-local");
+    const remoteId = accountId("google", "sub-remote");
+    const localState: GoogleComputeState = {
+      at: 1_700_000_000_000,
+      accounts: [{
+        id: localId, label: "ma***@ex***.test", plan: "AI Ultra", source: "vault", state: "ok",
+        ccu_balance: 2452.2, burn_per_hour: 15.86, hours_left: 154.6, assignments_count: 3,
+        eligible_gpus: ["H100", "A100", "G4", "L4", "T4"], eligible_tpus: ["V6E1"], checked_at: 1_700_000_000_000, error: null,
+      }],
+      vms: [
+        {
+          id: "gc_1", name: "worker-g4", account_id: localId, account_label: "ma***@ex***.test",
+          endpoint: "gpu-g4-s-1", accelerator: "G4", variant: "GPU", machine_shape: "STANDARD",
+          managed: true, state: "running", started_at: 1_699_996_400_000, last_activity_at: 1_700_000_000_000,
+          idle_minutes: 0, keep_alive_ok: true, last_keep_alive_at: 1_699_999_940_000, last_error: null, colab_cli_session: null,
+        },
+        {
+          id: "gc_2", name: "worker-l4-train", account_id: localId, account_label: "ma***@ex***.test",
+          endpoint: "gpu-l4-s-1", accelerator: "L4", variant: "GPU", machine_shape: "STANDARD",
+          managed: true, state: "running", started_at: 1_699_996_400_000, last_activity_at: 1_700_000_000_000,
+          idle_minutes: 0, keep_alive_ok: true, last_keep_alive_at: 1_699_999_940_000, last_error: null, colab_cli_session: null,
+        },
+        {
+          id: "gc_3", name: "worker-l4", account_id: localId, account_label: "ma***@ex***.test",
+          endpoint: "gpu-l4-s-2", accelerator: "L4", variant: "GPU", machine_shape: "STANDARD",
+          managed: true, state: "running", started_at: 1_699_996_400_000, last_activity_at: 1_700_000_000_000,
+          idle_minutes: 0, keep_alive_ok: true, last_keep_alive_at: 1_699_999_940_000, last_error: null, colab_cli_session: null,
+        },
+      ],
+      total_ccu_balance: 2452.2,
+      total_burn_per_hour: 15.86,
+      active_vms: 3,
+      managed_vms: 3,
+    };
+
+    const localOnly = summarizeGoogleGpus(localState);
+    expect(localOnly.gpuCount).toBe(3);
+    expect(localOnly.tpuCount).toBe(0);
+    expect(localOnly.breakdownText).toBe("1× G4 · 2× L4");
+    expect(localOnly.headline).toBe("3 Google GPUs engaged");
+
+    // Fleet accounts include both the local account (must be deduplicated!) and a remote peer's A100 account
+    const merged = summarizeFleetGoogleGpus(localState, [
+      {
+        id: localId, provider: "google", label: "ma***@ex***.test", usage_host: "maren-mbp",
+        compute: { ccu_balance: 2452.2, burn_per_hour: 15.86, active_vms: 3, eligible_gpus: ["G4", "L4"], eligible_tpus: [], active_accelerators: ["G4", "L4", "L4"] },
+      },
+      {
+        id: remoteId, provider: "google", label: "re***@ex***.test", usage_host: "maren-mini",
+        compute: { ccu_balance: 500, burn_per_hour: 11.77, active_vms: 1, eligible_gpus: ["A100"], eligible_tpus: [], active_accelerators: ["A100"] },
+      },
+    ]);
+    expect(merged.gpuCount).toBe(4);
+    expect(merged.breakdownText).toBe("1× A100 · 1× G4 · 2× L4");
+    expect(merged.remoteAccounts).toHaveLength(1);
+    expect(merged.remoteAccounts[0]?.host).toBe("maren-mini");
+
+    // renderWho includes engaged Google GPUs section + header + nested subagent count
+    const now = 1_700_000_000_000;
+    const team: TeamView = {
+      id: "t1", name: "harbor", authority: "n1", channels: [], plan: undefined as never,
+      members: [{ login: "maren@x", handle: "maren", role: "owner", display_name: "Maren" }],
+      nodes: [{ node_id: "n1", handle: "maren", hostname: "maren-mbp", ip: "100.64.0.1", online: true, last_seen: now, rtt_ms: 0, self: true, sync: { behind: 0, last_sync: now } }],
+    };
+    const agents: AgentView[] = [
+      { id: "maren/maren-mbp/agy-aaa111", handle: "maren", node: "n1", hostname: "maren-mbp", agent: "agy-aaa111", status: { agent: "agy-aaa111", state: "working", runtime: "other", runtime_name: "gemini" }, updated_at: now - 5_000, machine_online: true, effective_state: "working", archived: false, subagents: { working: 1, live: 1 } },
+      { id: "maren/maren-mbp/agy-aaa111.sub123456789", handle: "maren", node: "n1", hostname: "maren-mbp", agent: "agy-aaa111.sub123456789", status: { agent: "agy-aaa111.sub123456789", state: "working", runtime: "other", runtime_name: "gemini", parent: "agy-aaa111", subagent_type: "research" }, updated_at: now - 2_000, machine_online: true, effective_state: "working", archived: false },
+    ];
+    const who = renderWho(team, agents, now, undefined, merged);
+    expect(who).toContain("2 working (1 sub-agent)");
+    expect(who).toContain("4 Google GPUs engaged (1× A100 · 1× G4 · 2× L4)");
+    expect(who).toContain("Google Colab GPUs");
+    expect(who).toContain("worker-g4");
+    expect(who).toContain("worker-l4-train");
+    expect(who).toContain("via maren-mini");
+  });
+
+  test("GoogleComputeService.state() caches for 20s and respects refresh=true", async () => {
+    const root = makeTmp();
+    const walkieHome = join(root, ".walkie");
+    const home = join(root, "home");
+    mkdirSync(walkieHome, { recursive: true, mode: 0o700 });
+    mkdirSync(join(home, ".config", "colab-cli"), { recursive: true });
+    writeFileSync(join(home, ".config", "colab-cli", "token.json"), JSON.stringify(makeFakeCred()), { mode: 0o600 });
+
+    let now = 1_700_000_000_000;
+    let ccuHits = 0;
+    const fakeFetch: FetchLike = async (url) => {
+      if (url === "https://www.googleapis.com/oauth2/v2/userinfo") return jsonRes({ id: "sub-cache", email: "cache@example.test" });
+      if (url.includes("/tun/m/ccu-info")) {
+        ccuHits++;
+        return xssi({ currentBalance: 500, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ["L4"], eligibleTpus: [] });
+      }
+      if (url.includes("/tun/m/assignments")) return xssi({ assignments: [] });
+      return new Response("err", { status: 404 });
+    };
+
+    const svc = new GoogleComputeService(walkieHome, silentLog, null, { home, fetch: fakeFetch, clock: () => now, autostart: false });
+    await svc.state();
+    expect(ccuHits).toBe(1);
+    now += 10_000; // within 20s cache window -> zero extra fetch
+    await svc.state();
+    expect(ccuHits).toBe(1);
+    await svc.state({ refresh: true }); // force refresh bypasses cache
+    expect(ccuHits).toBe(2);
+    now += 25_000; // past 20s TTL -> re-probes
+    await svc.state();
+    expect(ccuHits).toBe(3);
   });
 });

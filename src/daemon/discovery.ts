@@ -36,7 +36,7 @@ import { IDLE_ARCHIVE_MS, OFFLINE_GRACE_MS } from "../protocol/agent-roster.ts";
 import { isSeatAgent } from "../protocol/seats.ts";
 import { cleanSubagentType, MAX_SUBAGENTS_PER_PARENT, shareableSubagentType, subagentName } from "../protocol/subagents.ts";
 import type { BodyOf } from "../protocol/schemas.ts";
-import { CPU_BUSY_RATIO, CpuTracker, judge, SESSION_ID_RE, titleOf, type AgyConversationSummary, type AgySubagentSummary, type FileKind, type TailInfo } from "./activity.ts";
+import { CPU_BUSY_RATIO, CpuTracker, judge, SESSION_ID_RE, titleOf, type AgyConversationSummary, type AgySubagentSummary, type ClaudeSubagentInfo, type FileKind, type TailInfo } from "./activity.ts";
 import { agentStatus } from "./agent-table.ts";
 import { DiscoveryFiles, LOOKUP_FAILED, type HookState } from "./discovery-files.ts";
 import type { Core } from "./core.ts";
@@ -113,6 +113,7 @@ export const PROCESS_LIST_TIMEOUT_MS = 5_000;
 export const SCAN_WARNING_INTERVAL_MS = 10 * 60_000;
 const CODEX_FILE_RETRY_BASE_MS = 15_000;
 const CODEX_FILE_RETRY_MAX_MS = 5 * 60_000;
+const CODEX_SUBS_REFRESH_MS = 30_000;
 
 async function readWithin<T>(read: Promise<T>, fallback: T, timeoutMs = ENRICH_READ_TIMEOUT_MS): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -313,7 +314,12 @@ interface Entry {
   /** Kimi (AGENT-SEE-1): when its session was last looked for, and the session's wire.jsonl and sessions directory. */
   kimiAt?: number; kimiPath?: string; kimiRoot?: string;
   /** Antigravity CLI (`agy`): appDataDir (e.g. ~/.gemini/antigravity-cli), last lock check, and active subagents. */
-  agyDir?: string; agyCheckedAt?: number; agySubagents?: DiscoveredAgent[]; agyActiveSubs?: AgySubagentSummary[];
+  agyDir?: string; agyCheckedAt?: number; agyActiveSubs?: AgySubagentSummary[];
+  /** Claude Code & Codex discovered subagents (unified across agy, codex, claude-code). */
+  claudeActiveSubs?: ClaudeSubagentInfo[];
+  codexSubRollouts?: Array<{ path: string; threadId: string; role?: string; nickname?: string }>;
+  codexSubsCheckedAt?: number;
+  discoveredSubagents?: DiscoveredAgent[];
   /** The last verdict, and when the session file was last read (a read that fails later keeps the verdict for a while). */
   seen?: SeenActivity; readAt?: number;
   lastBusyAt?: number; title?: string;
@@ -620,7 +626,7 @@ export class AgentDiscovery {
       const key = `${p.pid}:${p.startedAt ?? 0}`;
       const row = out.get(key);
       if (!row) return [];
-      const subs = this.cache.get(key)?.agySubagents;
+      const subs = this.cache.get(key)?.discoveredSubagents;
       return subs?.length ? [row, ...subs] : [row];
     });
     onPartial?.(() => ({
@@ -700,13 +706,27 @@ export class AgentDiscovery {
           : tokenLogin(rt, tokenEnv.get(p.pid)) ? { token_login: true as const } : {}),
         activity,
       };
-      entry.discovered = discovered;
+      let subs: DiscoveredAgent[] = [];
       if (rt === "gemini" && entry.agyDir && entry.agyActiveSubs?.length) {
-        entry.agySubagents = await this.buildAgySubagents(agent, p, key, entry, activity.model, usedFiles, now, deadline, active);
+        subs = await this.buildAgySubagents(agent, p, key, entry, activity.model, usedFiles, now, deadline, active);
         if (!active()) return;
-      } else {
-        entry.agySubagents = undefined;
+      } else if (rt === "codex" && entry.codexSubRollouts?.length) {
+        subs = await this.buildCodexSubagents(agent, p, key, entry, activity.model, usedFiles, now, deadline, active);
+        if (!active()) return;
+      } else if (rt === "claude-code" && entry.claudeActiveSubs?.length) {
+        subs = this.buildClaudeSubagents(agent, p, key, entry, activity.model, usedFiles);
       }
+      if (subs.length > 0 && !discovered.activity?.working) {
+        const newestSubAt = Math.max(now, ...subs.map((s) => s.activity?.last_active_at ?? 0));
+        discovered.activity = {
+          ...(discovered.activity ?? { working: true }),
+          working: true,
+          last_active_at: Math.round(newestSubAt),
+          step: "Waiting on a subagent",
+        };
+      }
+      entry.discoveredSubagents = subs.length ? subs : undefined;
+      entry.discovered = discovered;
       out.set(key, discovered);
       completed.add(key);
     };
@@ -744,8 +764,9 @@ export class AgentDiscovery {
     this.unexamined = new Set(queue.map(({ p }) => `${p.pid}:${p.startedAt ?? 0}`));
     for (const { p } of queue) {
       const key = `${p.pid}:${p.startedAt ?? 0}`;
-      const f = this.cache.get(key)?.file;
-      if (f) usedFiles.add(f);
+      const cached = this.cache.get(key);
+      if (cached?.file) usedFiles.add(cached.file);
+      for (const s of cached?.codexSubRollouts ?? []) usedFiles.add(s.path);
     }
     if (queue.length) this.warnScan("agent_discovery_budget_exhausted", { unexamined: queue.length, budget_ms: this.scanBudgetMs });
     await this.files.retain(usedFiles, deadline);
@@ -809,6 +830,7 @@ export class AgentDiscovery {
     let kind: FileKind = "other";
     let agySummary: AgyConversationSummary | null = null;
     entry.agyActiveSubs = undefined;
+    entry.claudeActiveSubs = undefined;
     if (rt === "claude-code" && session) {
       kind = "claude";
       const file = await this.files.claudeTranscript(login ?? this.claudeDir, entry.cwdAbs, session, now, deadline);
@@ -863,9 +885,19 @@ export class AgentDiscovery {
       if (info.unknown || info.newestIsTurn !== false) fileAt = read.mtime;
       else fileAt = info.lastTurnAt !== undefined ? Math.min(info.lastTurnAt, read.mtime) : entry.fileAt ?? null;
       if (kind === "claude" && path) {
-        const sub = await this.files.subagentsMtime(path, deadline);
+        const subs = await this.files.claudeActiveSubagents(path, now, entry.cwdAbs ?? "", deadline);
         if (!active()) return entry.seen ?? { working: false };
-        if (sub !== null && sub > (fileAt ?? 0)) fileAt = sub;
+        if (subs.length) {
+          entry.claudeActiveSubs = subs.slice(0, MAX_SUBAGENTS_PER_PARENT);
+          for (const s of entry.claudeActiveSubs) {
+            used.add(s.path);
+            if (s.mtime > (fileAt ?? 0)) fileAt = s.mtime;
+          }
+        } else {
+          const sub = await this.files.subagentsMtime(path, deadline);
+          if (!active()) return entry.seen ?? { working: false };
+          if (sub !== null && sub > (fileAt ?? 0)) fileAt = sub;
+        }
       }
     }
     const agyActiveSubs = entry.agyActiveSubs ?? [];
@@ -971,6 +1003,107 @@ export class AgentDiscovery {
     return out;
   }
 
+  /** Build DiscoveredAgent rows for active Codex spawned subagent rollouts held open by the parent `codex` process. */
+  private async buildCodexSubagents(
+    parentAgent: string, p: ProcRow, parentKey: string, entry: Entry, parentModel: string | undefined,
+    used: Set<string>, now: number, deadline: number, active: () => boolean,
+  ): Promise<DiscoveredAgent[]> {
+    const subs = entry.codexSubRollouts;
+    if (!subs?.length) return [];
+    const out: DiscoveredAgent[] = [];
+    for (const s of subs) {
+      if (!active() || Date.now() >= deadline) break;
+      used.add(s.path);
+      const name = subagentName(parentAgent, s.threadId);
+      if (!name) continue;
+      const file = await this.files.openFile(s.path, deadline);
+      if (!active()) return out;
+      if (!file || file === LOOKUP_FAILED) continue;
+      const subRead = await this.files.readAsync(file, "codex", entry.cwdAbs ?? "", deadline);
+      if (!active()) return out;
+      if (!subRead) continue;
+      used.add(file);
+      const sInfo = subRead.info;
+      const subFileAt = sInfo.unknown || sInfo.newestIsTurn !== false
+        ? subRead.mtime
+        : sInfo.lastTurnAt !== undefined ? Math.min(sInfo.lastTurnAt, subRead.mtime) : null;
+      const judged = judge(now, subFileAt, sInfo.midTurn, null, true);
+      if (!judged.working && !sInfo.toolRunning) continue;
+      const subType = shareableSubagentType(cleanSubagentType(s.role ?? s.nickname) ?? "subagent", this.share.prompts);
+      let subTitle: string | undefined;
+      if (this.share.prompts) {
+        subTitle = titleOf(sInfo.prompt) ?? titleOf(await this.files.firstPrompt(file, "codex", deadline));
+        if (!active()) return out;
+      }
+      const model = sInfo.model ?? parentModel;
+      out.push({
+        agent: name, runtime: "codex", pid: p.pid,
+        key: `${parentKey}:sub:${s.threadId}`,
+        parent: parentAgent, subagent_type: subType,
+        session: s.threadId.slice(0, 80),
+        ...(p.startedAt ? { started_at: p.startedAt } : {}),
+        ...(entry.ctx ? { repo: (entry.ctx.repo ?? basename(entry.cwdAbs ?? "")).slice(0, 120) } : {}),
+        ...(entry.ctx?.branch ? { branch: entry.ctx.branch.slice(0, 120) } : {}),
+        ...(entry.ctx?.cwd ? { cwd: entry.ctx.cwd.slice(0, 300) } : {}),
+        activity: {
+          working: true,
+          last_active_at: Math.round(judged.lastActiveAt ?? subRead.mtime),
+          file: true as const,
+          file_active_at: Math.round(subRead.mtime),
+          ...(sInfo.toolRunning ? { tool_running: true as const, pending: true as const } : {}),
+          step: sInfo.step ?? "Sub-agent started",
+          ...(model ? { model } : {}),
+          ...(subTitle ? { title: subTitle } : {}),
+        },
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Build DiscoveredAgent rows for active Claude Code subagent transcripts (`<session>/subagents/agent-*.jsonl`).
+   * Skips any subagent card already created/owned by live Claude SubagentStart/SubagentStop hooks so hook authority wins.
+   */
+  private buildClaudeSubagents(
+    parentAgent: string, p: ProcRow, parentKey: string, entry: Entry, parentModel: string | undefined,
+    used: Set<string>,
+  ): DiscoveredAgent[] {
+    const subs = entry.claudeActiveSubs;
+    if (!subs?.length) return [];
+    const out: DiscoveredAgent[] = [];
+    for (const s of subs) {
+      used.add(s.path);
+      const name = subagentName(parentAgent, s.id);
+      if (!name) continue;
+      const existing = this.core.store.agent(this.core.nodeId, name);
+      if (existing && !this.isOwned(name, existing, agentStatus(existing) as Status)) continue;
+      const subType = shareableSubagentType(cleanSubagentType(s.agentType) ?? "subagent", this.share.prompts);
+      const subTitle = this.share.prompts ? titleOf(s.description || s.prompt) : undefined;
+      const model = s.model ?? parentModel;
+      out.push({
+        agent: name, runtime: "claude-code", pid: p.pid,
+        key: `${parentKey}:sub:${s.id}`,
+        parent: parentAgent, subagent_type: subType,
+        session: s.id.slice(0, 80),
+        ...(p.startedAt ? { started_at: p.startedAt } : {}),
+        ...(entry.ctx ? { repo: (entry.ctx.repo ?? basename(entry.cwdAbs ?? "")).slice(0, 120) } : {}),
+        ...(entry.ctx?.branch ? { branch: entry.ctx.branch.slice(0, 120) } : {}),
+        ...(entry.ctx?.cwd ? { cwd: entry.ctx.cwd.slice(0, 300) } : {}),
+        activity: {
+          working: true,
+          last_active_at: Math.round(s.mtime),
+          file: true as const,
+          file_active_at: Math.round(s.mtime),
+          ...(s.toolRunning ? { tool_running: true as const, pending: true as const } : {}),
+          step: s.step ?? "Sub-agent started",
+          ...(model ? { model } : {}),
+          ...(subTitle ? { title: subTitle } : {}),
+        },
+      });
+    }
+    return out;
+  }
+
   private async sessionOf(p: ProcRow, rt: AgentRuntime, kid: Record<string, string> | undefined, entry: Entry, login: string | undefined,
     deadline: number, active: () => boolean): Promise<string | undefined> {
     const valid = (s: string | undefined) => (s && SESSION_ID_RE.test(s) ? s : undefined);
@@ -1013,8 +1146,9 @@ export class AgentDiscovery {
       return entry.thread;
     }
     if (rt === "opencode" || rt === "hermes") return undefined;
+    const now = this.now();
     if (!entry.thread || !entry.file) {
-      if (entry.fileRetryAt !== undefined && this.now() < entry.fileRetryAt) return entry.thread;
+      if (entry.fileRetryAt !== undefined && now < entry.fileRetryAt) return entry.thread;
       // The backoff below is for a file the lookup confirmed missing. A lookup that got no answer (the listing timed out or
       // failed, the worker is down) says nothing about the file: it is tried again on the next scan, and the delay stays.
       let rollout = entry.rollout;
@@ -1022,7 +1156,34 @@ export class AgentDiscovery {
         const open = await readWithin<string[] | null>(this.provider.openFiles(p.pid), null).catch((): null => null);
         if (!active()) return undefined;
         if (open === null) return entry.thread;
-        rollout = open.find((f) => ROLLOUT_RE.test(f));
+        entry.codexSubsCheckedAt = now;
+        const rollouts = open.filter((f) => ROLLOUT_RE.test(f));
+        if (rollouts.length === 1) {
+          rollout = rollouts[0];
+          entry.codexSubRollouts = undefined;
+        } else if (rollouts.length > 1) {
+          const metas = await Promise.all(rollouts.map((r) => this.files.codexRolloutMeta(r, deadline)));
+          if (!active()) return undefined;
+          const parentIdx = metas.findIndex((m) => m && !m.isSubagent);
+          const idx = parentIdx >= 0 ? parentIdx : Math.max(0, metas.findIndex((m) => !m?.isSubagent));
+          rollout = rollouts[idx] ?? rollouts[0];
+          const parentThread = metas[idx]?.threadId ?? (rollout ? ROLLOUT_RE.exec(rollout)?.[1] : undefined);
+          const subs: NonNullable<Entry["codexSubRollouts"]> = [];
+          for (let i = 0; i < rollouts.length && subs.length < MAX_SUBAGENTS_PER_PARENT; i++) {
+            const r = rollouts[i] as string;
+            if (r === rollout) continue;
+            const m = metas[i];
+            if (!m?.isSubagent) continue;
+            const threadId = m.threadId ?? ROLLOUT_RE.exec(r)?.[1];
+            if (!threadId || threadId === parentThread) continue;
+            subs.push({
+              path: r, threadId,
+              ...(m.agentRole ? { role: m.agentRole } : {}),
+              ...(m.agentNickname ? { nickname: m.agentNickname } : {}),
+            });
+          }
+          entry.codexSubRollouts = subs.length ? subs : undefined;
+        }
         if (rollout) { entry.thread = ROLLOUT_RE.exec(rollout)?.[1]; entry.rollout = rollout; }
       }
       if (rollout) {
@@ -1039,6 +1200,35 @@ export class AgentDiscovery {
         const delay = entry.fileRetryDelayMs ?? CODEX_FILE_RETRY_BASE_MS;
         entry.fileRetryAt = this.now() + delay;
         entry.fileRetryDelayMs = Math.min(delay * 2, CODEX_FILE_RETRY_MAX_MS);
+      }
+    } else if (now - (entry.codexSubsCheckedAt ?? 0) >= CODEX_SUBS_REFRESH_MS) {
+      // Periodically inspect open rollouts of a live Codex process to pick up newly spawned child subagent rollouts.
+      const open = await readWithin<string[] | null>(this.provider.openFiles(p.pid), null).catch((): null => null);
+      if (!active()) return undefined;
+      if (open !== null) {
+        entry.codexSubsCheckedAt = now;
+        const rollouts = open.filter((f) => ROLLOUT_RE.test(f));
+        if (rollouts.length <= 1) {
+          entry.codexSubRollouts = undefined;
+        } else {
+          const candidates = rollouts.filter((r) => r !== entry.rollout && r !== entry.file);
+          const metas = await Promise.all(candidates.map((r) => this.files.codexRolloutMeta(r, deadline)));
+          if (!active()) return undefined;
+          const subs: NonNullable<Entry["codexSubRollouts"]> = [];
+          for (let i = 0; i < candidates.length && subs.length < MAX_SUBAGENTS_PER_PARENT; i++) {
+            const r = candidates[i] as string;
+            const m = metas[i];
+            if (!m?.isSubagent) continue;
+            const threadId = m.threadId ?? ROLLOUT_RE.exec(r)?.[1];
+            if (!threadId || threadId === entry.thread) continue;
+            subs.push({
+              path: r, threadId,
+              ...(m.agentRole ? { role: m.agentRole } : {}),
+              ...(m.agentNickname ? { nickname: m.agentNickname } : {}),
+            });
+          }
+          entry.codexSubRollouts = subs.length ? subs : undefined;
+        }
       }
     }
     return entry.thread;

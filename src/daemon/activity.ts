@@ -108,7 +108,7 @@ export interface TailInfo {
   prompt?: string;
 }
 
-export type FileKind = "claude" | "codex" | "kimi" | "agy" | "other";
+export type FileKind = "claude" | "claude-sub" | "codex" | "kimi" | "agy" | "other";
 
 interface Rec { [k: string]: unknown }
 
@@ -142,8 +142,8 @@ function userTexts(content: unknown): string[] {
 }
 
 /** A record written by the turn itself (not bookkeeping: queue-operation, ai-title, mode, attachment, ...). */
-function claudeKind(r: Rec): "turn-user" | "interrupt" | "assistant" | "turn-end" | null {
-  if (r.isSidechain === true) return null;
+function claudeKind(r: Rec, allowSidechain = false): "turn-user" | "interrupt" | "assistant" | "turn-end" | null {
+  if (!allowSidechain && r.isSidechain === true) return null;
   if (r.type === "assistant") return "assistant";
   if (r.type === "user") {
     if (r.isMeta === true) return null;
@@ -161,14 +161,14 @@ function timeOf(r: Rec): number | undefined {
   return Number.isFinite(t) ? t : undefined;
 }
 
-function claudeTail(recs: readonly Rec[], cwd: string, detail: boolean): TailInfo {
+function claudeTail(recs: readonly Rec[], cwd: string, detail: boolean, allowSidechain = false): TailInfo {
   const info: TailInfo = { midTurn: false, newestIsTurn: false };
   let decided = false;
   let newest = true;
   for (let i = recs.length - 1; i >= 0; i--) {
     const r = recs[i] as Rec;
-    const kind = claudeKind(r);
-    if (newest && r.isSidechain !== true) { info.newestIsTurn = kind !== null; newest = false; }
+    const kind = claudeKind(r, allowSidechain);
+    if (newest && (allowSidechain || r.isSidechain !== true)) { info.newestIsTurn = kind !== null; newest = false; }
     if (kind === null) continue;
     info.turnSeen = true;
     if (info.lastTurnAt === undefined) { const t = timeOf(r); if (t !== undefined) info.lastTurnAt = t; }
@@ -194,15 +194,15 @@ function claudeTail(recs: readonly Rec[], cwd: string, detail: boolean): TailInf
     if (decided && info.step && info.model && info.prompt && info.lastTurnAt !== undefined) break;
   }
   // tool_use with no tool_result after it (and no turn end since): still running, however quiet (Codex r3 #3).
-  const open = openClaudeTools(recs).size;
+  const open = openClaudeTools(recs, new Set(), allowSidechain).size;
   return open > 0 ? { ...info, toolRunning: true, midTurn: true } : info;
 }
 
 /** Tool calls still open after `recs`, starting from `init` (the calls open before them). */
-export function openClaudeTools(recs: readonly Rec[], init: ReadonlySet<string> = new Set()): Set<string> {
+export function openClaudeTools(recs: readonly Rec[], init: ReadonlySet<string> = new Set(), allowSidechain = false): Set<string> {
   const open = new Set(init);
   for (const r of recs) {
-    const kind = claudeKind(r);
+    const kind = claudeKind(r, allowSidechain);
     if (kind === null) continue;
     if (kind === "turn-end" || kind === "interrupt") { open.clear(); continue; }
     const content = Array.isArray(obj(r.message).content) ? (obj(r.message).content as unknown[]).map(obj) : [];
@@ -412,6 +412,7 @@ function agyStep(tc: Rec, cwd: string, detail: boolean): string | undefined {
   if (!rawName) return undefined;
   if (rawName === "manage_task") return "Waiting on a command's output";
   if (rawName === "schedule") return "Waiting";
+  if (rawName === "ask_question") return "Needs your answer";
   const aliased = AGY_TOOL_ALIAS[rawName] ?? rawName;
   return describeTool(aliased, agyToolInput(rawName, obj(tc.args)), cwd, detail);
 }
@@ -536,15 +537,47 @@ export function readAgySummary(agyDir: string, conversationId: string, uid: numb
       conversation_id: string; status: string; not_fully_idle: number | boolean; killed: number | boolean;
       parent_conversation_id: string; agent_name: string; last_modified_time: string; title: string;
     };
-    const rows = db.query<Row, [string, string]>(
-      `SELECT conversation_id, status, not_fully_idle, killed, parent_conversation_id, agent_name, last_modified_time, title
-       FROM conversation_summaries
-       WHERE conversation_id = ? OR parent_conversation_id = ?`,
-    ).all(conversationId, conversationId);
+    const hasParentsTable = Boolean(
+      db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversation_parents'").get(),
+    );
+    // Recursive CTE walks all descendant subagents (depth 1..6), including nested subagents & swarm/workflow workers.
+    // SQLite allows one recursive SELECT per CTE, so unify edges in a non-recursive CTE first.
+    const sql = hasParentsTable
+      ? `WITH RECURSIVE
+           edges(child, parent) AS (
+             SELECT conversation_id, parent_conversation_id FROM conversation_summaries WHERE parent_conversation_id != ''
+             UNION
+             SELECT conversation_id, parent_id FROM conversation_parents WHERE parent_id != ''
+           ),
+           tree(cid, depth) AS (
+             SELECT ?, 0
+             UNION ALL
+             SELECT e.child, tree.depth + 1
+             FROM edges e
+             JOIN tree ON e.parent = tree.cid
+             WHERE tree.depth < 6
+           )
+         SELECT DISTINCT cs.conversation_id, cs.status, cs.not_fully_idle, cs.killed,
+                cs.parent_conversation_id, cs.agent_name, cs.last_modified_time, cs.title
+         FROM conversation_summaries cs
+         JOIN tree ON cs.conversation_id = tree.cid`
+      : `WITH RECURSIVE tree(cid, depth) AS (
+           SELECT ?, 0
+           UNION ALL
+           SELECT c.conversation_id, tree.depth + 1
+           FROM conversation_summaries c
+           JOIN tree ON c.parent_conversation_id = tree.cid
+           WHERE tree.depth < 6
+         )
+         SELECT DISTINCT cs.conversation_id, cs.status, cs.not_fully_idle, cs.killed,
+                cs.parent_conversation_id, cs.agent_name, cs.last_modified_time, cs.title
+         FROM conversation_summaries cs
+         JOIN tree ON cs.conversation_id = tree.cid`;
+    const rows = db.query<Row, [string]>(sql).all(conversationId);
     const parent = rows.find((r) => r.conversation_id === conversationId);
     if (!parent) return null;
     const subagents: AgySubagentSummary[] = rows
-      .filter((r) => r.conversation_id !== conversationId && r.parent_conversation_id === conversationId && SESSION_ID_RE.test(r.conversation_id))
+      .filter((r) => r.conversation_id !== conversationId && SESSION_ID_RE.test(r.conversation_id))
       .map((r) => ({
         id: r.conversation_id,
         status: String(r.status ?? ""),
@@ -553,7 +586,8 @@ export function readAgySummary(agyDir: string, conversationId: string, uid: numb
         agentName: String(r.agent_name ?? ""),
         title: String(r.title ?? ""),
         modifiedAt: parseAgyDbTime(r.last_modified_time),
-      }));
+      }))
+      .sort((a, b) => (b.modifiedAt ?? 0) - (a.modifiedAt ?? 0));
     return {
       id: parent.conversation_id,
       status: String(parent.status ?? ""),
@@ -570,6 +604,28 @@ export function readAgySummary(agyDir: string, conversationId: string, uid: numb
   }
 }
 
+export interface CodexRolloutMeta {
+  threadId?: string;
+  isSubagent: boolean;
+  parentThreadId?: string;
+  agentRole?: string;
+  agentNickname?: string;
+}
+
+export interface ClaudeSubagentInfo {
+  id: string;
+  path: string;
+  mtime: number;
+  agentType?: string;
+  description?: string;
+  model?: string;
+  step?: string;
+  prompt?: string;
+  toolRunning?: boolean;
+}
+
+const CLAUDE_SUBAGENT_FILE_RE = /^agent-([A-Za-z0-9_-]{4,64})\.jsonl$/;
+
 /**
  * What the end of a session file says. `detail` (share_activity): the activity line is the tool call's redacted text;
  * otherwise a fixed phrase ("Running a command").
@@ -577,7 +633,8 @@ export function readAgySummary(agyDir: string, conversationId: string, uid: numb
 export function parseTail(text: string, kind: FileKind, fromStart = false, cwd = "", detail = false): TailInfo {
   if (kind === "other") return { midTurn: false, newestIsTurn: true };
   const recs = records(text, fromStart);
-  if (kind === "claude") return claudeTail(recs, cwd, detail);
+  if (kind === "claude") return claudeTail(recs, cwd, detail, false);
+  if (kind === "claude-sub") return claudeTail(recs, cwd, detail, true);
   if (kind === "kimi") return kimiTail(recs, cwd, detail);
   if (kind === "agy") return agyTail(recs, cwd, detail);
   return codexTail(recs, detail);
@@ -700,6 +757,7 @@ export class SessionFiles {
   private readonly calls = new Map<string, { parsedTo: number; open: Set<string> }>();
   private readonly paths = new Map<string, { path: string | null; at: number }>();
   private readonly heads = new Map<string, string | undefined>();
+  private readonly codexMeta = new Map<string, CodexRolloutMeta | null>();
   /** A transcript's containment root (<config dir>/projects), checked on every read of it. */
   private readonly roots = new Map<string, string>();
   private readonly detail: boolean;
@@ -768,6 +826,96 @@ export class SessionFiles {
     return readAgySummary(agyDir, conversationId, this.uid);
   }
 
+  /**
+   * Codex rollout header (`session_meta`, cached per path): distinguishes parent CLI rollouts from spawned subagent
+   * rollouts (`source.subagent.thread_spawn`) held open by the same `codex` process.
+   */
+  codexRolloutMeta(path: string): CodexRolloutMeta | null {
+    if (this.codexMeta.has(path)) return this.codexMeta.get(path) ?? null;
+    if (!path.endsWith(".jsonl") || !statFile(path, this.uid)) return null;
+    const text = readRange(path, 0, 8 * 1024, this.uid);
+    if (!text) return null;
+    let meta: CodexRolloutMeta | null = null;
+    for (const r of records(text, true)) {
+      if (r.type !== "session_meta") continue;
+      const p = obj(r.payload);
+      const src = p.source;
+      const sub = src && typeof src === "object" ? obj(obj(src).subagent) : null;
+      const spawn = sub ? obj(sub.thread_spawn) : null;
+      const isSubagent = Boolean(sub && (typeof spawn?.parent_thread_id === "string" || "subagent" in obj(src)));
+      const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+      meta = {
+        threadId: str(p.id),
+        isSubagent,
+        ...(spawn ? { parentThreadId: str(spawn.parent_thread_id) } : {}),
+        agentRole: str(spawn?.agent_role) ?? str(p.agent_role),
+        agentNickname: str(spawn?.agent_nickname) ?? str(p.agent_nickname),
+      };
+      break;
+    }
+    this.codexMeta.set(path, meta);
+    return meta;
+  }
+
+  /**
+   * Active Claude Code subagent transcripts under `<project>/<session>/subagents/agent-*.jsonl`.
+   * Checks sibling `agent-*.meta.json` (skipping `finished: true`) and parses sidechain JSONL tails so subagents
+   * are discovered even without SubagentStart/SubagentStop hooks (e.g. headless `claude -p` or pre-hook sessions).
+   */
+  claudeActiveSubagents(transcript: string, now: number, cwd = ""): ClaudeSubagentInfo[] {
+    const dir = join(transcript.replace(/\.jsonl$/, ""), "subagents");
+    const root = this.roots.get(transcript);
+    const names = listDir(dir, MAX_DIR_ENTRIES);
+    if (!names.length) return [];
+    const out: ClaudeSubagentInfo[] = [];
+    for (const n of names) {
+      const m = CLAUDE_SUBAGENT_FILE_RE.exec(n);
+      if (!m) continue;
+      const id = m[1] as string;
+      const file = join(dir, n);
+      const st = statFile(file, this.uid);
+      if (!st || now - st.mtime > MID_TURN_MAX_MS) continue;
+      if (root && !inside(root, file)) continue;
+      // Optional sibling metadata (`agent-<id>.meta.json`) marks completed subagents immediately and supplies agentType/description.
+      let agentType: string | undefined;
+      let description: string | undefined;
+      let metaModel: string | undefined;
+      const metaPath = join(dir, `agent-${id}.meta.json`);
+      const metaRaw = statFile(metaPath, this.uid) && (!root || inside(root, metaPath))
+        ? readRange(metaPath, 0, 8 * 1024, this.uid, root) : null;
+      if (metaRaw) {
+        try {
+          const meta = JSON.parse(metaRaw) as Record<string, unknown>;
+          if (meta.finished === true) continue;
+          if (typeof meta.agentType === "string" && meta.agentType.trim()) agentType = meta.agentType.trim();
+          if (typeof meta.description === "string" && meta.description.trim()) description = meta.description.trim();
+          if (typeof meta.pickedEffortModel === "string" && meta.pickedEffortModel.trim()) metaModel = meta.pickedEffortModel.trim().slice(0, 60);
+          else if (typeof meta.model === "string" && meta.model.trim()) metaModel = meta.model.trim().slice(0, 60);
+        } catch { /* unreadable meta: fall back to transcript tail */ }
+      }
+      if (root) this.roots.set(file, root);
+      const read = this.read(file, "claude-sub", cwd);
+      if (!read) continue;
+      const fileAt = read.info.unknown || read.info.newestIsTurn !== false
+        ? read.mtime
+        : read.info.lastTurnAt !== undefined ? Math.min(read.info.lastTurnAt, read.mtime) : null;
+      const judged = judge(now, fileAt, read.info.midTurn, null, true);
+      if (!judged.working && !read.info.toolRunning) continue;
+      out.push({
+        id,
+        path: file,
+        mtime: read.mtime,
+        ...(agentType ? { agentType } : {}),
+        ...(description ? { description } : {}),
+        ...(read.info.model ?? metaModel ? { model: read.info.model ?? metaModel } : {}),
+        ...(read.info.step ? { step: read.info.step } : {}),
+        ...(read.info.prompt ? { prompt: read.info.prompt } : {}),
+        ...(read.info.toolRunning ? { toolRunning: true } : {}),
+      });
+    }
+    return out.sort((a, b) => b.mtime - a.mtime);
+  }
+
   /** Newest write among a Claude session's subagent transcripts (<project>/<session>/subagents/*.jsonl). */
   subagentsMtime(transcript: string): number | null {
     const dir = join(transcript.replace(/\.jsonl$/, ""), "subagents");
@@ -813,7 +961,8 @@ export class SessionFiles {
   private openCalls(path: string, size: number, kind: FileKind, root?: string): number | null {
     const prev = this.calls.get(path);
     const track = (recs: Rec[], init: ReadonlySet<string>) => (
-      kind === "claude" ? openClaudeTools(recs, init)
+      kind === "claude" ? openClaudeTools(recs, init, false)
+        : kind === "claude-sub" ? openClaudeTools(recs, init, true)
         : kind === "kimi" ? openKimiCalls(recs, init)
         : kind === "agy" ? openAgyCalls(recs, init)
         : openCodexCalls(recs, init)
@@ -873,7 +1022,8 @@ export class SessionFiles {
     const text = kind === "other" ? null : readRange(path, 0, HEAD_BYTES, this.uid, this.roots.get(path));
     let prompt: string | undefined;
     for (const r of text ? records(text, true) : []) {
-      if (kind === "claude" && claudeKind(r) === "turn-user") prompt = promptText(obj(r.message).content);
+      if (kind === "claude" && claudeKind(r, false) === "turn-user") prompt = promptText(obj(r.message).content);
+      if (kind === "claude-sub" && claudeKind(r, true) === "turn-user") prompt = promptText(obj(r.message).content);
       if (kind === "kimi") prompt = kimiPrompt(r);
       if (kind === "agy") prompt = agyPrompt(r);
       if (kind === "codex" && r.type === "event_msg" && obj(r.payload).type === "user_message") {
@@ -890,6 +1040,7 @@ export class SessionFiles {
   retain(paths: ReadonlySet<string>): void {
     for (const k of [...this.tails.keys()]) if (!paths.has(k)) this.tails.delete(k);
     for (const k of [...this.heads.keys()]) if (!paths.has(k)) this.heads.delete(k);
+    for (const k of [...this.codexMeta.keys()]) if (!paths.has(k)) this.codexMeta.delete(k);
     for (const k of [...this.roots.keys()]) if (!paths.has(k)) this.roots.delete(k);
     for (const k of [...this.calls.keys()]) if (!paths.has(k)) this.calls.delete(k);
     for (const [k, v] of [...this.paths]) if (v.path && !paths.has(v.path)) this.paths.delete(k);

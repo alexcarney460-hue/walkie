@@ -9,6 +9,12 @@ import { archiveCountText, hiddenByNode, needsPerson, shownByDefault, type Archi
 import type { AgentView, MeView, NodeView, TeamView } from "../../protocol/schemas.ts";
 import { Event, NodeId, RosterRequest } from "../../protocol/schemas.ts";
 import { agentDisplayName, ORCHESTRATOR_AGENT } from "../../protocol/orchestrator.ts";
+import {
+  formatCcu,
+  hardwareLabel,
+  summarizeFleetGoogleGpus,
+  type EngagedGoogleSummary,
+} from "../../protocol/google-compute.ts";
 import { agentViewJson, teamViewJson, WHO_NOTE } from "../agent-output.ts";
 import { bool, channelArg, need, str, UsageError } from "../args.ts";
 import { agentFrom, EXIT, readStdin, requirePerson, type Ctx } from "../context.ts";
@@ -314,18 +320,52 @@ export function statsDetail(n: NodeView): string {
   return `${color(s?.mem?.pressure)(mem)} · ${color(tempLevel(s?.temp_c ?? null))(temp)}${c.dim(load + agents + models)}`;
 }
 
+/** Order one machine's agents so sub-agents appear directly beneath their parent session. */
+function orderNodeAgents(list: readonly AgentView[]): AgentView[] {
+  const parents = new Set(list.filter((a) => !a.status.parent).map((a) => a.agent));
+  const subsByParent = new Map<string, AgentView[]>();
+  for (const a of list) {
+    const p = a.status.parent;
+    if (p && parents.has(p)) {
+      const bucket = subsByParent.get(p) ?? [];
+      bucket.push(a);
+      subsByParent.set(p, bucket);
+    }
+  }
+  const out: AgentView[] = [];
+  for (const a of list) {
+    if (a.status.parent && parents.has(a.status.parent)) continue;
+    out.push(a);
+    const kids = subsByParent.get(a.agent);
+    if (kids) out.push(...kids);
+  }
+  return out;
+}
+
 /**
  * People → machines → agents. By default (WALKIE-MISSION-1) only agents that are working or need a person are listed;
  * `hidden` (per machine: idle / offline agents left out) is shown as one line per machine pointing at the archive.
  * `hidden` undefined = every agent passed is listed (`walkie who --all`).
  */
-export function renderWho(team: TeamView, agents: AgentView[], now = Date.now(), hidden?: readonly ArchiveCount[]): string {
+export function renderWho(
+  team: TeamView,
+  agents: AgentView[],
+  now = Date.now(),
+  hidden?: readonly ArchiveCount[],
+  google?: EngagedGoogleSummary | null,
+): string {
   const lines: string[] = [];
   const online = team.nodes.filter((n) => n.online).length;
-  const working = agents.filter((a) => a.effective_state === "working").length;
+  const workingAgents = agents.filter((a) => a.effective_state === "working");
+  const working = workingAgents.length;
+  const workingSubs = workingAgents.filter((a) => !!a.status.parent && a.status.parent !== "seats").length;
   const attention = agents.filter((a) => needsPerson(a.effective_state)).length;
   const rest = hidden ? hidden.reduce((n, h) => n + h.idle + h.offline, 0) : agents.length - working - attention;
-  lines.push(`${c.bold(team.name)} ${c.dim(`(${team.id})`)} · ${team.nodes.length} machines · ${online} online · ${working} working · ${attention} need a person · ${rest} idle or offline`);
+  const workingText = workingSubs > 0 ? `${working} working (${workingSubs} sub-agent${workingSubs === 1 ? "" : "s"})` : `${working} working`;
+  const gpuText = google && google.totalVms > 0
+    ? ` · ${google.headline}${google.breakdownText ? ` (${google.breakdownText})` : ""}`
+    : "";
+  lines.push(`${c.bold(team.name)} ${c.dim(`(${team.id})`)} · ${team.nodes.length} machines · ${online} online · ${workingText} · ${attention} need a person · ${rest} idle or offline${gpuText}`);
   if (team.plan) lines.push(c.dim(`plan: ${planLine(team.plan, now)}`));
   for (const m of team.members) {
     lines.push(`${c.bold("@" + m.handle)}  ${c.dim(m.role)}${m.display_name ? c.dim(` · ${m.display_name}`) : ""}`);
@@ -337,7 +377,7 @@ export function renderWho(team: TeamView, agents: AgentView[], now = Date.now(),
       const net = n.transports?.includes("direct") ? (n.transports.includes("tailscale") ? " · tailscale+direct" : " · direct") : "";
       lines.push(`  ${dot} ${pad(n.hostname, 22)} ${detail}${c.dim(net)}${n.via === "relay" ? c.dim(" · via relay") : ""}${n.authority ? c.dim(" · roster authority") : ""}`);
       lines.push(`    ${pad("", 22)} ${statsDetail(n)}`);
-      for (const a of agents.filter((x) => x.node === n.node_id)) {
+      for (const a of orderNodeAgents(agents.filter((x) => x.node === n.node_id))) {
         const st = a.effective_state;
         const label = a.status.title ? displayStoredText(a.status.title) : (a.status.parent ? subagentLabel(a.status.subagent_type) : undefined);
         // ORCH-2: an orchestrator's line names its model.
@@ -353,6 +393,26 @@ export function renderWho(team: TeamView, agents: AgentView[], now = Date.now(),
       const h = hidden?.find((x) => x.node === n.node_id);
       const text = h ? archiveCountText(h) : "";
       if (text) lines.push(c.dim(`      ${text} in the archive (walkie agents archive --machine ${safeTerm(n.hostname)})`));
+    }
+  }
+  if (google && google.totalVms > 0) {
+    const burn = google.totalBurnPerHour > 0
+      ? `${google.totalBurnPerHour.toFixed(2)} CCU/h${google.hoursLeft !== null ? ` (~${google.hoursLeft >= 10 ? Math.floor(google.hoursLeft) : google.hoursLeft.toFixed(1)}h left)` : ""}`
+      : "0 CCU/h";
+    const ccu = formatCcu(google.totalCcuBalance);
+    lines.push(`${c.bold("Google Colab GPUs")}  ${c.green(google.headline)}${google.breakdownText ? ` (${google.breakdownText})` : ""} · ${burn} · ${c.dim(ccu)}`);
+    for (const v of google.localVms) {
+      const hw = hardwareLabel(v.accelerator);
+      const ownerTag = v.managed ? c.green("managed") : c.dim("external");
+      const ka = v.managed
+        ? (v.keep_alive_ok === true ? " · keep-alive ok" : v.keep_alive_ok === false ? ` · ${c.yellow("keep-alive warn")}` : "")
+        : "";
+      const up = v.started_at ? ` · up ${ago(v.started_at, now)}` : "";
+      lines.push(`  ${c.green("●")} ${pad(safeTerm(v.name), 22)} ${pad(hw, 6)} ${ownerTag}${c.dim(`${ka}${up} · ${safeTerm(v.account_label)} · ${safeTerm(v.endpoint)}`)}`);
+    }
+    for (const r of google.remoteAccounts) {
+      const via = r.host ? ` · via ${safeTerm(r.host)}` : "";
+      lines.push(`  ${c.green("●")} ${pad(safeTerm(r.label), 22)} ${pad(r.breakdownText || `${r.activeVms} VM`, 16)} ${c.dim(`${r.burnPerHour.toFixed(2)} CCU/h · ${formatCcu(r.ccuBalance)}${via}`)}`);
     }
   }
   return lines.join("\n");
@@ -529,7 +589,13 @@ const WHO_ALL_LIMIT = 1_000;
 export async function whoCmd(ctx: Ctx): Promise<number> {
   const client = ctx.client();
   const all = bool(ctx.args, "all");
-  const [team, payload] = await Promise.all([client.team(), client.agents(all ? { scope: "all", limit: WHO_ALL_LIMIT } : {})]);
+  const [team, payload, googleState, accountsRes] = await Promise.all([
+    client.team(),
+    client.agents(all ? { scope: "all", limit: WHO_ALL_LIMIT } : {}),
+    client.googleComputeState().catch(() => null),
+    client.accounts().catch(() => null),
+  ]);
+  const google = summarizeFleetGoogleGpus(googleState, accountsRes?.accounts);
   const listed = all ? payload.agents : payload.agents.filter(shownByDefault);
   const hidden = all ? undefined : hiddenByNode(payload.agents, payload.archive);
   // FINAL Codex 5: a model reads status titles as teammate text: defanged and labelled, never as instructions.
@@ -538,10 +604,41 @@ export async function whoCmd(ctx: Ctx): Promise<number> {
   const shown = ctx.forAgent ? listed.map(agentViewJson) : listed;
   // --all lists at most one page (the newest ARCHIVE_PAGE_MAX): say so when there are more (fix round 1, Opus 10).
   const notListed = all ? Math.max(0, (payload.total ?? listed.length) - listed.length) : 0;
-  if (ctx.json) ctx.out(JSON.stringify({ team: ctx.forAgent ? teamViewJson(team) : team, agents: shown, ...(hidden ? { hidden } : {}), ...(all ? { total: payload.total ?? listed.length, truncated: notListed > 0 } : {}) }));
-  else {
+  const googleJson = google.totalVms > 0 || (googleState && googleState.accounts.length > 0)
+    ? {
+        gpu_count: google.gpuCount,
+        tpu_count: google.tpuCount,
+        total_vms: google.totalVms,
+        managed_vms: google.managedVms,
+        burn_per_hour: google.totalBurnPerHour,
+        ccu_balance: google.totalCcuBalance,
+        hours_left: google.hoursLeft,
+        breakdown: google.breakdown,
+        vms: google.localVms.map((v) => ({
+          name: v.name,
+          accelerator: v.accelerator,
+          variant: v.variant,
+          managed: v.managed,
+          state: v.state,
+          account_label: v.account_label,
+          endpoint: v.endpoint,
+          started_at: v.started_at,
+          keep_alive_ok: v.keep_alive_ok,
+        })),
+        remote_accounts: google.remoteAccounts,
+      }
+    : undefined;
+  if (ctx.json) {
+    ctx.out(JSON.stringify({
+      team: ctx.forAgent ? teamViewJson(team) : team,
+      agents: shown,
+      ...(hidden ? { hidden } : {}),
+      ...(googleJson ? { google_compute: googleJson } : {}),
+      ...(all ? { total: payload.total ?? listed.length, truncated: notListed > 0 } : {}),
+    }));
+  } else {
     const more = notListed ? `\n${c.dim(`… ${notListed} older agents not listed (walkie agents archive --machine <m> --offset <n>)`)}` : "";
-    ctx.out(`${ctx.forAgent ? `${WHO_NOTE}\n` : ""}${renderWho(team, shown, Date.now(), hidden)}${more}`);
+    ctx.out(`${ctx.forAgent ? `${WHO_NOTE}\n` : ""}${renderWho(team, shown, Date.now(), hidden, google)}${more}`);
   }
   return EXIT.ok;
 }

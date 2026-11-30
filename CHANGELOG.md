@@ -7,6 +7,11 @@ release notes. A pre-release tag (`vX.Y.Z-pre.N`, like this one) is published as
 
 ## Unreleased
 
+## v0.2.0-pre.24
+
+- Engaged Google GPUs tracking: cache `/v1/compute/google/state` for 20s (with `?refresh=1` force-refresh and automatic invalidation on start/stop/adopt/keep-alive), surface engaged Google Colab GPUs/TPUs (live breakdown like `1× G4 · 2× L4`, CCU/h burn rate, CCUs remaining, uptime, keep-alive health, and safe two-step Stop / Keep-alive / Adopt actions) directly in Mission Control (Home & Agents and machines, with fleet-replicated peer fallback) and in `walkie who` / `walkie who --json`.
+- Cross-runtime subagent tracking: traverse nested Antigravity (`agy`) subagent trees recursively (depth 1–6 across `conversation_summaries.parent_conversation_id` and `conversation_parents`), discover active Codex spawned subagent rollouts (`source.subagent.thread_spawn`) held open alongside the parent CLI rollout while keeping non-subagent parent selection accurate, and discover active Claude Code sidechain subagent transcripts (`subagents/agent-*.jsonl` + `agent-*.meta.json`, respecting hook-owned cards) with sub-agent counts surfaced in `walkie who`, `SummaryStrip`, and machine headers.
+
 ## v0.2.0-pre.23
 
 - Antigravity CLI (`agy`) discovery: bind running `agy` processes to their active conversation via `presence/<uuid>.lock` (and `conversations/<uuid>.db` fallback), name sessions `agy-<6>`, parse `transcript.jsonl` for live model/activity/tool-call status, read `conversation_summaries.db` read-only for authoritative live run state (`CASCADE_RUN_STATUS_RUNNING` / `not_fully_idle`), and publish active child subagents as nested `agy-<6>.<12>` cards in Mission Control and `walkie who`.

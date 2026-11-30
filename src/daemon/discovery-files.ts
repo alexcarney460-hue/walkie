@@ -1,7 +1,7 @@
 // A bounded async boundary around the existing checked session-file reader and other scan filesystem work.
 // A timed-out worker is replaced; late replies cannot update a later scan's caches or result.
 import type { RepoContext } from "../agent/identity.ts";
-import type { AgyConversationSummary, FileKind, TailInfo } from "./activity.ts";
+import type { AgyConversationSummary, ClaudeSubagentInfo, CodexRolloutMeta, FileKind, TailInfo } from "./activity.ts";
 import type { KimiSession } from "./kimi-sessions.ts";
 import type { Logger } from "./logger.ts";
 
@@ -295,6 +295,12 @@ export class DiscoveryFiles {
   }
   agySummary(agyDir: string, conversationId: string, deadline: number): Promise<AgyConversationSummary | null> {
     return this.call("agySummary", [agyDir, conversationId], null, deadline);
+  }
+  codexRolloutMeta(path: string, deadline: number): Promise<CodexRolloutMeta | null> {
+    return this.call("codexRolloutMeta", [path], null, deadline);
+  }
+  claudeActiveSubagents(transcript: string, now: number, cwd: string, deadline: number): Promise<ClaudeSubagentInfo[]> {
+    return this.call("claudeActiveSubagents", [transcript, now, cwd], [], deadline);
   }
   readAsync(path: string, kind: FileKind, cwd: string, deadline: number): Promise<{ mtime: number; info: TailInfo } | null> {
     return this.call("read", [path, kind, cwd], null, deadline);

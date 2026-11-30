@@ -33,7 +33,9 @@ function svcFor(c: RouteCtx): GoogleComputeService {
 route("GET", "/v1/compute/google/state", async (c) => {
   adminRead(c);
   c.noTimeout();
-  return json(await svcFor(c).state());
+  const q = c.url.searchParams.get("refresh");
+  const refresh = q === "1" || q === "true";
+  return json(await svcFor(c).state({ refresh }));
 });
 
 route("POST", "/v1/compute/google/start", async (c) => {

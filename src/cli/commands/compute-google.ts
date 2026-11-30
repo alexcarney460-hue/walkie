@@ -97,7 +97,7 @@ export async function computeGoogle(ctx: Ctx): Promise<number> {
     case "status":
     case "list":
     case "accounts": {
-      const s = await ctx.client().googleComputeState();
+      const s = await ctx.client().googleComputeState({ refresh: true });
       print(s, renderGoogleComputeState(s));
       return EXIT.ok;
     }

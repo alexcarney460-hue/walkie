@@ -27,6 +27,9 @@ import { LocalLagBanner, type LocalLag } from "./LocalLagBanner.tsx";
 import { UnreachedNotice } from "./UnreachedBanner.tsx";
 import { isCloudAgent } from "../../../../src/protocol/guest-cloud.ts";
 import { FleetCapacityBadge, useSeatSnapshot } from "../../components/FleetCapacity.tsx";
+import { useGoogleCompute } from "../../api/google-compute.ts";
+import { GoogleGpusSection } from "../../components/GoogleGpusSection.tsx";
+import { summarizeFleetGoogleGpus, type EngagedGoogleSummary } from "../../../../src/protocol/google-compute.ts";
 
 /** Mission Control shows working agents and those needing a person; the strip narrows it to one of those. */
 type StateFilter = "all" | "working" | "waiting" | "blocked";
@@ -87,16 +90,37 @@ function ProjectCounts({ shown, projects }: { shown: readonly AgentView[]; proje
   );
 }
 
-function SummaryStrip({ agents, nodes, onPick, active }: { agents: AgentView[]; nodes: NodeView[]; onPick: (f: StateFilter) => void; active: StateFilter }) {
+function SummaryStrip({
+  agents,
+  nodes,
+  google,
+  onPick,
+  active,
+}: {
+  agents: AgentView[];
+  nodes: NodeView[];
+  google: EngagedGoogleSummary;
+  onPick: (f: StateFilter) => void;
+  active: StateFilter;
+}) {
   const count = (s: AgentState) => agents.filter((a) => a.effective_state === s).length;
+  const workingSubs = agents.filter((a) => a.effective_state === "working" && !!a.status.parent && a.status.parent !== "seats").length;
   const online = nodes.filter((n) => n.online).length;
-  const stats: Array<{ id: StateFilter; n: number; label: string; tone: string }> = [
-    { id: "working", n: count("working"), label: STATE_LABEL.working, tone: "working" },
+  const hasGpus = google.totalVms > 0;
+  const gpuCount = google.acceleratorCount > 0 ? google.acceleratorCount : google.totalVms;
+  const gpuLabel = google.gpuCount > 0 && google.tpuCount === 0
+    ? (google.gpuCount === 1 ? "Google GPU" : "Google GPUs")
+    : google.tpuCount > 0 && google.gpuCount === 0
+      ? (google.tpuCount === 1 ? "Google TPU" : "Google TPUs")
+      : "Google compute";
+  const jumpToGpus = () => document.getElementById("google-gpus")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  const stats: Array<{ id: StateFilter; n: number; label: string; tone: string; sub?: string }> = [
+    { id: "working", n: count("working"), label: STATE_LABEL.working, tone: "working", ...(workingSubs > 0 ? { sub: plural(workingSubs, "sub-agent") } : {}) },
     { id: "waiting", n: count("waiting"), label: STATE_LABEL.waiting, tone: "waiting" },
     { id: "blocked", n: count("blocked"), label: STATE_LABEL.blocked, tone: "blocked" },
   ];
   return (
-    <div className="summary" role="group" aria-label="Show only">
+    <div className={`summary${hasGpus ? " has-google-gpus" : ""}`} role="group" aria-label="Show only">
       {stats.map((s) => (
         <button
           key={s.id}
@@ -107,12 +131,25 @@ function SummaryStrip({ agents, nodes, onPick, active }: { agents: AgentView[]; 
         >
           <span className="summary-n tnum">{s.n}</span>
           <span className="summary-label"><span className="summary-dot" aria-hidden="true" />{s.label}</span>
+          {s.sub && <span className="summary-sub tnum">{s.sub}</span>}
         </button>
       ))}
       <div className="summary-stat summary-static">
         <span className="summary-n tnum">{online}<span className="summary-of">/{nodes.length}</span></span>
         <span className="summary-label">machines online</span>
       </div>
+      {hasGpus && (
+        <button
+          type="button"
+          className="summary-stat tone-working summary-gpus"
+          onClick={jumpToGpus}
+          data-testid="summary-google-gpus"
+        >
+          <span className="summary-n tnum">{gpuCount}</span>
+          <span className="summary-label"><span className="summary-dot" aria-hidden="true" />{gpuLabel}</span>
+          {google.breakdownText && <span className="summary-sub tnum">{google.breakdownText}</span>}
+        </button>
+      )}
     </div>
   );
 }
@@ -210,6 +247,7 @@ function MachineBlock({ node, agents, hidden, accounts, onOpen, filtered, comput
   const sync = !node.online ? (node.sync.error ?? "unreachable") : node.sync.behind > 0 ? `syncing, ${node.sync.behind} behind` : "in sync";
   const known = agents.length + (hidden ? hidden.idle + hidden.offline : 0);
   const working = agents.filter((a) => a.effective_state === "working").length;
+  const workingSubs = agents.filter((a) => a.effective_state === "working" && !!a.status.parent && a.status.parent !== "seats").length;
   return (
     <div className={`machine ${node.online ? "" : "is-offline"}`} data-testid={`machine-${node.hostname}`} style={hueVar("--mh", machineHue(node.hostname))}>
       <div className="machine-head">
@@ -217,7 +255,9 @@ function MachineBlock({ node, agents, hidden, accounts, onOpen, filtered, comput
         <a className="machine-name mono" href={hrefFor({ view: "machine", node: node.node_id })}>{node.hostname}</a>
         {node.self && <span className="chip">this machine</span>}
         {rental && <RentedChip rental={rental} quotes={compute.quotes} canStop={owner} />}
-        <span className={`machine-live tnum${working ? " is-on" : ""}`} data-testid={`machine-live-${node.hostname}`}>{working} working</span>
+        <span className={`machine-live tnum${working ? " is-on" : ""}`} data-testid={`machine-live-${node.hostname}`}>
+          {working} working{workingSubs > 0 ? ` · ${workingSubs} sub` : ""}
+        </span>
         <span className={`dot ${node.online ? "dot-on" : "dot-off"}`} aria-hidden="true" />
         <span className="machine-stat tnum">{node.online ? (node.self ? "local" : `${node.rtt_ms ?? "?"} ms`) : "offline"}</span>
         <span className={`machine-stat ${node.online && node.sync.behind > 0 ? "is-warn" : ""} ${!node.online ? "is-bad" : ""}`}>{sync}</span>
@@ -313,6 +353,8 @@ function LiveView({ shown, cloud, hidden, home = false }: { shown: AgentView[]; 
   const refreshGuests = useCallback(() => { void api.guests().then(setGuestRegistry).catch(() => setGuestRegistry(null)); }, []);
   const meNodeId = me?.node?.id;
   useEffect(() => { if (meNodeId) refreshGuests(); }, [meNodeId, refreshGuests]);
+  const { state: googleState, refreshing: googleRefreshing, refresh: refreshGoogle } = useGoogleCompute(!!meNodeId);
+  const google = useMemo(() => summarizeFleetGoogleGpus(googleState, accounts), [googleState, accounts]);
   const owner = me?.role === "owner";
   const compute = useCompute(owner);
   const [stateFilter, setStateFilter] = useState<StateFilter>("all");
@@ -348,15 +390,26 @@ function LiveView({ shown, cloud, hidden, home = false }: { shown: AgentView[]; 
   const other = sortAgents(shown.filter((a) => (!people.length || people.includes(a.handle)) && matches(a, stateFilter)
     && !(memberHandles.has(a.handle) && (isCloudAgent(a) || nodes.some((n) => n.node_id === a.node && n.handle === a.handle)))));
 
+  const workingCount = shown.filter((a) => a.effective_state === "working").length;
+  const workingSubCount = shown.filter((a) => a.effective_state === "working" && !!a.status.parent && a.status.parent !== "seats").length;
+
   return (
     <>
       <p className="mission-lede">
-        {plural(shown.filter((a) => a.effective_state === "working").length, "agent")} working
+        {`${plural(workingCount, "agent")} working`}
+        {workingSubCount > 0 && <> ({plural(workingSubCount, "sub-agent")})</>}
         {attention.length > 0 && <> · {attention.length} need{attention.length === 1 ? "s" : ""} you</>}
-        {" "}on {plural(nodes.length, "machine")}. Idle and ended agents are in the <a href={hrefFor({ view: "agents", tab: "archive" })}>Archive</a>.
+        {" "}on {plural(nodes.length, "machine")}
+        {google.totalVms > 0 && <> · {google.headline}{google.breakdownText ? ` (${google.breakdownText})` : ""}</>}.
+        {" "}Idle and ended agents are in the <a href={hrefFor({ view: "agents", tab: "archive" })}>Archive</a>.
       </p>
-      <SummaryStrip agents={shown} nodes={nodes} active={stateFilter} onPick={setStateFilter} />
+      <SummaryStrip agents={shown} nodes={nodes} google={google} active={stateFilter} onPick={setStateFilter} />
       {!home && <NeedsYouBanner agents={attention} />}
+      {google.totalVms > 0 && (
+        <ErrorBoundary scope="item" name="Google Colab GPUs" resetKeys={[google, now]}>
+          <GoogleGpusSection summary={google} now={now} refreshing={googleRefreshing} onRefresh={refreshGoogle} />
+        </ErrorBoundary>
+      )}
 
       {members.length > 1 && (
         <div className="filters" role="toolbar" aria-label="Filter agents">

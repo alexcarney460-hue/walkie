@@ -61,6 +61,7 @@ import {
 
 export const GOOGLE_COMPUTE_FILE = "google-compute.json";
 export const GOOGLE_COMPUTE_TICK_MS = 60_000;
+export const GOOGLE_COMPUTE_STATE_CACHE_MS = 20_000;
 const EXEC_MAX_OUTPUT = 64 * 1024;
 
 interface ManagedVmRecord {
@@ -134,6 +135,7 @@ export interface GoogleComputeOptions {
   fetch?: FetchLike;
   clock?: () => number;
   tickMs?: number;
+  stateCacheMs?: number;
   autostart?: boolean;
   onAccountCompute?: (accountId: string, compute: AccountCompute) => void;
   colabBin?: string | null;
@@ -227,12 +229,15 @@ export class GoogleComputeService {
   private readonly fetchFn: FetchLike;
   private readonly clock: () => number;
   private readonly tickMs: number;
+  private readonly stateCacheMs: number;
   private readonly file: string;
   private readonly onAccountCompute?: (accountId: string, compute: AccountCompute) => void;
   private readonly colabBin: string | null;
   private readonly execRunner: GoogleComputeExecRunner;
   private readonly managed = new Map<string, ManagedVmRecord>(); // keyed by endpoint
   private readonly localIdentityCache = new Map<string, { id: string; label: string }>();
+  private cachedState: GoogleComputeState | null = null;
+  private inflightState: Promise<GoogleComputeState> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
   private stopped = false;
@@ -247,6 +252,7 @@ export class GoogleComputeService {
     this.fetchFn = opts.fetch ?? ((url, init) => fetch(url, init));
     this.clock = opts.clock ?? Date.now;
     this.tickMs = opts.tickMs ?? GOOGLE_COMPUTE_TICK_MS;
+    this.stateCacheMs = opts.stateCacheMs ?? GOOGLE_COMPUTE_STATE_CACHE_MS;
     this.file = join(walkieHome, GOOGLE_COMPUTE_FILE);
     this.onAccountCompute = opts.onAccountCompute;
     const localColab = join(this.home, ".local", "bin", "colab");
@@ -485,44 +491,65 @@ export class GoogleComputeService {
 
   // ---- public operations --------------------------------------------------------------
 
-  async state(): Promise<GoogleComputeState> {
-    const now = this.clock();
-    const probes = await this.probeAll(now);
-    const colabSessions = readColabCliSessionNames(this.home);
+  private invalidateStateCache(): void {
+    this.cachedState = null;
+  }
 
-    // Prune managed records whose account responded cleanly AND no longer lists that endpoint.
-    let pruned = false;
-    for (const p of probes) {
-      if (p.view.state !== "ok") continue;
-      const liveEndpoints = new Set(p.assignments.map((a) => a.endpoint));
-      for (const [ep, rec] of this.managed) {
-        if (rec.account_id === p.src.id && !liveEndpoints.has(ep)) {
-          this.managed.delete(ep);
-          pruned = true;
+  async state(opts?: { refresh?: boolean }): Promise<GoogleComputeState> {
+    const now = this.clock();
+    if (!opts?.refresh && this.cachedState && this.stateCacheMs > 0 && now - this.cachedState.at < this.stateCacheMs) {
+      return this.cachedState;
+    }
+    if (!opts?.refresh && this.inflightState) {
+      return this.inflightState;
+    }
+    const run = (async (): Promise<GoogleComputeState> => {
+      const ts = this.clock();
+      const probes = await this.probeAll(ts);
+      const colabSessions = readColabCliSessionNames(this.home);
+
+      // Prune managed records whose account responded cleanly AND no longer lists that endpoint.
+      let pruned = false;
+      for (const p of probes) {
+        if (p.view.state !== "ok") continue;
+        const liveEndpoints = new Set(p.assignments.map((a) => a.endpoint));
+        for (const [ep, rec] of this.managed) {
+          if (rec.account_id === p.src.id && !liveEndpoints.has(ep)) {
+            this.managed.delete(ep);
+            pruned = true;
+          }
         }
       }
-    }
-    if (pruned) this.save();
+      if (pruned) this.save();
 
-    const vms: GoogleComputeVmView[] = [];
-    for (const p of probes) {
-      for (const a of p.assignments) {
-        vms.push(this.buildVmView(a, p.src, colabSessions));
+      const vms: GoogleComputeVmView[] = [];
+      for (const p of probes) {
+        for (const a of p.assignments) {
+          vms.push(this.buildVmView(a, p.src, colabSessions));
+        }
       }
+
+      const totalCcu = Number(probes.reduce((sum, p) => sum + (p.view.ccu_balance ?? 0), 0).toFixed(2));
+      const totalBurn = Number(probes.reduce((sum, p) => sum + (p.view.burn_per_hour ?? 0), 0).toFixed(2));
+
+      const next: GoogleComputeState = {
+        at: ts,
+        accounts: probes.map((p) => p.view),
+        vms,
+        total_ccu_balance: totalCcu,
+        total_burn_per_hour: totalBurn,
+        active_vms: vms.length,
+        managed_vms: vms.filter((v) => v.managed).length,
+      };
+      this.cachedState = next;
+      return next;
+    })();
+    if (!opts?.refresh) this.inflightState = run;
+    try {
+      return await run;
+    } finally {
+      if (this.inflightState === run) this.inflightState = null;
     }
-
-    const totalCcu = Number(probes.reduce((sum, p) => sum + (p.view.ccu_balance ?? 0), 0).toFixed(2));
-    const totalBurn = Number(probes.reduce((sum, p) => sum + (p.view.burn_per_hour ?? 0), 0).toFixed(2));
-
-    return {
-      at: now,
-      accounts: probes.map((p) => p.view),
-      vms,
-      total_ccu_balance: totalCcu,
-      total_burn_per_hour: totalBurn,
-      active_vms: vms.length,
-      managed_vms: vms.filter((v) => v.managed).length,
-    };
   }
 
   /**
@@ -631,6 +658,7 @@ export class GoogleComputeService {
       };
       this.managed.set(assigned.endpoint, record);
       this.save();
+      this.invalidateStateCache();
 
       if (req.sync_colab_cli && cand.src.source === "local") {
         try { syncColabCliSessionFile(this.home, name, assigned); } catch { /* non-fatal */ }
@@ -706,6 +734,7 @@ export class GoogleComputeService {
       this.log.info("google_compute_stopped", { account: item.probe.src.id, endpoint: item.assignment.endpoint });
     }
     this.save();
+    this.invalidateStateCache();
 
     for (const src of touchedAccounts.values()) {
       await this.probeAccount(src, this.clock()).catch(() => undefined);
@@ -783,6 +812,7 @@ export class GoogleComputeService {
       this.log.info("google_compute_adopted", { account: item.probe.src.id, endpoint: item.assignment.endpoint, name });
     }
     this.save();
+    this.invalidateStateCache();
     return { adopted, synced_colab_cli: syncedCli };
   }
 
@@ -798,6 +828,7 @@ export class GoogleComputeService {
     if (res.gone) {
       this.managed.delete(found.assignment.endpoint);
       this.save();
+      this.invalidateStateCache();
       throw new HttpError(404, "vm_gone", `Colab VM ${found.assignment.endpoint} is no longer running on Google's backend`);
     }
     const existing = this.managed.get(found.assignment.endpoint);
@@ -811,6 +842,7 @@ export class GoogleComputeService {
         last_error: null,
       });
       this.save();
+      this.invalidateStateCache();
     }
     return { ok: res.ok, vm: this.buildVmView(found.assignment, found.probe.src, colabSessions) };
   }
@@ -864,6 +896,7 @@ export class GoogleComputeService {
       if (existing) {
         this.managed.set(found.assignment.endpoint, { ...existing, last_activity_at: this.clock() });
         this.save();
+        this.invalidateStateCache();
       }
 
       const scrub = (s: string) => redactSecrets(scrubMessage(s, [proxyToken], EXEC_MAX_OUTPUT)).text;
@@ -979,7 +1012,10 @@ export class GoogleComputeService {
         }
       }
 
-      if (dirty) this.save();
+      if (dirty) {
+        this.save();
+        this.invalidateStateCache();
+      }
     } catch (err) {
       this.log.warn("google_compute_tick_failed", { err: err instanceof Error ? err.message : String(err) });
     } finally {

@@ -532,7 +532,10 @@ export class WalkieClient {
   computeCredit(block: CreditBlock, account_id?: string) { return this.request<{ url: string }>("POST", "/v1/compute/credit", { block, ...(account_id ? { account_id } : {}) }, Math.max(this.timeoutMs, 25_000)); }
 
   // ---- Google account bundled compute (Colab CCUs & GPU/TPU VMs) ----
-  googleComputeState() { return this.request<GoogleComputeState>("GET", "/v1/compute/google/state", undefined, Math.max(this.timeoutMs, 30_000)); }
+  googleComputeState(opts?: { refresh?: boolean }) {
+    const qs = opts?.refresh ? "?refresh=1" : "";
+    return this.request<GoogleComputeState>("GET", `/v1/compute/google/state${qs}`, undefined, Math.max(this.timeoutMs, 30_000));
+  }
   googleComputeStart(b: GoogleVmStartReq) { return this.request<GoogleVmStartRes>("POST", "/v1/compute/google/start", b, Math.max(this.timeoutMs, 90_000)); }
   googleComputeStop(b: GoogleVmStopReq) { return this.request<GoogleVmStopRes>("POST", "/v1/compute/google/stop", b, Math.max(this.timeoutMs, 45_000)); }
   googleComputeAdopt(b: GoogleVmAdoptReq) { return this.request<GoogleVmAdoptRes>("POST", "/v1/compute/google/adopt", b, Math.max(this.timeoutMs, 30_000)); }

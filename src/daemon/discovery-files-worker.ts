@@ -28,6 +28,8 @@ globalThis.onmessage = async (event: MessageEvent<Request>) => {
       case "kimiFile": value = files.kimiFile(args[0] as string, args[1] as string); break;
       case "agyTranscript": value = files.agyTranscript(args[0] as string, args[1] as string); break;
       case "agySummary": value = files.agySummary(args[0] as string, args[1] as string); break;
+      case "codexRolloutMeta": value = files.codexRolloutMeta(args[0] as string); break;
+      case "claudeActiveSubagents": value = files.claudeActiveSubagents(args[0] as string, args[1] as number, args[2] as string); break;
       case "read": value = files.read(args[0] as string, args[1] as Parameters<SessionFiles["read"]>[1], args[2] as string); break;
       case "subagentsMtime": value = files.subagentsMtime(args[0] as string); break;
       case "firstPrompt": value = files.firstPrompt(args[0] as string, args[1] as Parameters<SessionFiles["firstPrompt"]>[1]); break;

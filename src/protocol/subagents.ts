@@ -16,6 +16,7 @@ export const SUBAGENT_ARCHIVE_TTL_MS = 86_400_000;
 export const BUILTIN_SUBAGENT_TYPES: ReadonlySet<string> = new Set([
   "general-purpose", "Explore", "Plan", "statusline-setup", "output-style-setup", "claude-code-guide", "fork",
   "self", "research", "image-generator",
+  "subagent", "explorer", "worker", "default",
 ]);
 
 /** What a custom (non built-in) sub-agent type is shared as without share_prompts. */

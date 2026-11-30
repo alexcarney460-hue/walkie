@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { googleComputeApi } from "../api/google-compute.ts";
 import { friendlyError } from "../api/client.ts";
+import { ago, useCoarseNow } from "../lib/time.ts";
 import {
   formatCcu,
   GOOGLE_GPU_ACCELERATORS,
   GOOGLE_IDLE_MINUTES_DEFAULT,
   GOOGLE_TPU_ACCELERATORS,
   hardwareLabel,
+  summarizeGoogleGpus,
   type GoogleComputeState,
 } from "../../../src/protocol/google-compute.ts";
 
@@ -21,15 +23,16 @@ export function GoogleComputePanel() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const now = useCoarseNow();
   const [hw, setHw] = useState<string>("L4");
   const [account, setAccount] = useState<string>("");
   const [idleMinutes, setIdleMinutes] = useState<number>(GOOGLE_IDLE_MINUTES_DEFAULT);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
     setLoading(true);
     setError(null);
     try {
-      const next = await googleComputeApi.state();
+      const next = await googleComputeApi.state(force);
       setState(next);
     } catch (err) {
       setError(friendlyError(err));
@@ -38,7 +41,7 @@ export function GoogleComputePanel() {
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load(false); }, [load]);
 
   const onStart = async () => {
     setBusy("start");
@@ -110,6 +113,7 @@ export function GoogleComputePanel() {
   if (!state || state.accounts.length === 0) return null;
 
   const unmanagedCount = state.vms.filter((v) => !v.managed).length;
+  const summary = summarizeGoogleGpus(state);
 
   return (
     <section className="gcomp-panel" aria-label="Google account compute">
@@ -121,7 +125,9 @@ export function GoogleComputePanel() {
             {" · "}
             {state.total_burn_per_hour > 0 ? `${state.total_burn_per_hour.toFixed(2)} CCU/h` : "0 CCU/h idle"}
             {" · "}
-            {state.active_vms} active VM{state.active_vms === 1 ? "" : "s"} ({state.managed_vms} managed)
+            {summary.totalVms > 0
+              ? `${summary.headline}${summary.breakdownText ? ` (${summary.breakdownText})` : ""} · ${state.managed_vms} managed`
+              : "0 active VMs"}
           </p>
         </div>
         <div className="gcomp-actions">
@@ -130,7 +136,7 @@ export function GoogleComputePanel() {
               Adopt {unmanagedCount} external
             </button>
           )}
-          <button type="button" className="btn btn-ghost btn-sm" disabled={loading || busy !== null} onClick={() => void load()}>
+          <button type="button" className="btn btn-ghost btn-sm" disabled={loading || busy !== null} onClick={() => void load(true)}>
             {loading ? "Refreshing…" : "Refresh"}
           </button>
         </div>
@@ -188,7 +194,17 @@ export function GoogleComputePanel() {
                 <strong className="mono">{v.name}</strong>
                 <span className="chip">{hardwareLabel(v.accelerator)}</span>
                 <span className={`chip ${v.managed ? "acct-vault-badge" : ""}`}>{v.managed ? "Managed" : "External"}</span>
-                <span className="muted">{v.account_label} · <span className="mono">{v.endpoint}</span></span>
+                {v.managed && v.keep_alive_ok !== null && (
+                  <span className={`google-gpu-ka tnum ${v.keep_alive_ok === false ? "is-warn" : ""}`}>
+                    {v.keep_alive_ok ? "keep-alive ok" : "keep-alive warn"}
+                  </span>
+                )}
+                <span className="muted tnum">
+                  {v.account_label}
+                  {v.started_at !== null ? ` · up ${ago(v.started_at, now)}` : ""}
+                  {" · "}
+                  <span className="mono">{v.endpoint}</span>
+                </span>
               </div>
               <div className="gcomp-vm-btns">
                 {!v.managed ? (
