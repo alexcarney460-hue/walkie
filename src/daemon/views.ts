@@ -297,7 +297,7 @@ export function accountsView(core: Core, sync: SyncManager, now = Date.now()): A
     // (round 2, Codex 7): a lease from the owner's own machine, or one naming a live grant this (owner) daemon issued for
     // that account to that machine — each grant backs one lease.
     if (!online) continue;
-    for (const l of snap?.leases ?? []) {
+    for (const l of [...(snap?.leases ?? []), ...(googleSnap?.leases ?? [])]) {
       const owner = l.owner ?? member.handle;
       const granted = owner === core.myHandle?.() && !!l.grant && !usedGrants.has(l.grant) && core.vaultGrants?.valid(l.grant, l.account, n.node_id, now) === true;
       if (granted) usedGrants.add(l.grant as string);

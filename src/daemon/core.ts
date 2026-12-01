@@ -298,6 +298,7 @@ export class Core {
   vaultRoomLeft: (id: string, now: number) => number | null = () => null;
   vaultRefresh: (id: string) => void = () => undefined;
   vaultRenew: (id: string) => void = () => undefined;
+  vaultRenewGoogle: (id: string) => Promise<boolean> = async () => false;
   readonly vaultNonces = new NonceBook();
   readonly vaultGrants = new GrantBook();
 

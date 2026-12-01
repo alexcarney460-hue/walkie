@@ -103,7 +103,7 @@ export function readVaultCredential(walkieHome: string, provider: VaultHomeProvi
     const allowedName = provider === "codex"
       ? name === "auth.json"
       : provider === "google"
-        ? name === "token.json" || name === "meta.json"
+        ? name === "token.json" || name === "agy-token.json" || name === "meta.json"
         : /^credentials\/kimi-code(?:-env-[0-9a-fA-F]{16})?\.json$/.test(name);
     if (!allowedName) {
       throw new Error("invalid vault credential name");

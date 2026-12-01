@@ -38,6 +38,18 @@ export function writeGoogleVaultFiles(
   if (meta) writeDurable(join(home, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
 }
 
+/** Writes the Antigravity (`agy`) OAuth token file (0600) and optional metadata inside a Google vault home. */
+export function writeGoogleAgyVaultFiles(
+  walkieHome: string,
+  home: string,
+  agyTokenJson: string,
+  meta?: GoogleVaultMeta,
+): void {
+  verifyPrivateVaultHome(walkieHome, "google", home);
+  writeDurable(join(home, "agy-token.json"), agyTokenJson.endsWith("\n") ? agyTokenJson : agyTokenJson + "\n");
+  if (meta) writeDurable(join(home, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
+}
+
 export function finalGoogleHome(pending: string, walkieHome: string, id: string): string {
   if (!/^[0-9a-f]{24}$/.test(id) || resolve(dirname(pending)) !== resolve(vaultGoogleRoot(walkieHome)) || !/^pending-[0-9a-f]{12}$/.test(basename(pending))) {
     throw new Error("invalid Google vault home");
@@ -60,7 +72,7 @@ export function finalGoogleHome(pending: string, walkieHome: string, id: string)
   return dest;
 }
 
-const ALLOWED_FILES = new Set(["token.json", "meta.json"]);
+const ALLOWED_FILES = new Set(["token.json", "agy-token.json", "meta.json"]);
 
 export function removeGoogleHome(dir: string, walkieHome: string): { moved: string[] } {
   if (resolve(dirname(dir)) !== resolve(vaultGoogleRoot(walkieHome)) || !/^(?:[0-9a-f]{24}|pending-[0-9a-f]{12})$/.test(basename(dir))) {

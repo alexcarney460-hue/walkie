@@ -25,9 +25,11 @@ export const READING_MAX_AGE_MS = 60 * 60_000;
 /** COMPANY POOL (Alex decision): the last 10 % of every window is kept for the login's person (pool-rules.ts). */
 export { PERSONAL_RESERVE_PCT };
 
+export type SelectableProvider = "claude" | "codex" | "google";
+
 export interface Candidate {
   id: string;
-  provider: "claude" | "codex";
+  provider: SelectableProvider;
   label: string;
   /** The owner's handle (null: this machine's owner, before a team exists). */
   owner: string | null;
@@ -77,12 +79,12 @@ export interface Excluded {
   outOfRoom: boolean;
   /** Affirmatively AT its limit (a fresh exhausted reading, a window at 100 %, or a limit mark), not merely near it. */
   atLimit?: boolean;
-  provider?: "claude" | "codex";
+  provider?: SelectableProvider;
   owner?: string | null;
 }
 
 /** RESET-CLOCK-1: the account that frees first when nothing is usable (for an orchestrator to schedule on). */
-export interface NextFree { at: number; id: string; key: string; label: string; provider: "claude" | "codex"; owner: string | null }
+export interface NextFree { at: number; id: string; key: string; label: string; provider: SelectableProvider; owner: string | null }
 
 export interface Selection {
   pick: Ranked | null;
@@ -100,7 +102,7 @@ export interface Selection {
 }
 
 export interface SelectOptions {
-  provider: "claude" | "codex";
+  provider: SelectableProvider;
   model?: string | null;
   now: number;
   thresholdPct?: number;
@@ -183,7 +185,7 @@ export function nextFreeOf(excluded: readonly Excluded[], now: number): NextFree
   let best: Excluded | null = null;
   for (const e of excluded) if (e.until !== null && e.until > now && e.provider && (!best || e.until < (best.until as number))) best = e;
   if (!best) return null;
-  return { at: best.until as number, id: best.id, key: best.key ?? best.id, label: best.label, provider: best.provider as "claude" | "codex", owner: best.owner ?? null };
+  return { at: best.until as number, id: best.id, key: best.key ?? best.id, label: best.label, provider: best.provider as SelectableProvider, owner: best.owner ?? null };
 }
 
 function tieBreak(a: Ranked, b: Ranked): number {
@@ -227,12 +229,20 @@ export function select(cands: readonly Candidate[], o: SelectOptions): Selection
       continue;
     }
     // COMPANY POOL (Codex p8 HIGH 2): another person's pooled login keeps its last PERSONAL_RESERVE_PCT for its person
-    // using a fresh reading. Unknown or stale usage holds a new launch until refreshed.
+    // using a fresh reading. Unknown or stale usage holds a new launch until refreshed (except Google Antigravity,
+    // which exposes no percentage usage meter — its relogin & exhausted checks still apply).
     if (c.pooled && !c.own) {
       if (c.usage?.state === "exhausted") { out(c, "limit reached", usageUntil(c.usage), true, true); continue; }
       const last = freshRoomOf(c.usage, o.model, o.now);
-      if (last === null) { out(c, `usage unknown: the last ${PERSONAL_RESERVE_PCT}% kept for its person can't be checked`, null); continue; }
-      if (last - PERSONAL_RESERVE_PCT <= 0) { out(c, `kept for its person (the last ${PERSONAL_RESERVE_PCT}%)`, recoveryAt(c.usage, o.model, o.now), true, true); continue; }
+      if (last === null) {
+        if (c.provider !== "google") {
+          out(c, `usage unknown: the last ${PERSONAL_RESERVE_PCT}% kept for its person can't be checked`, null);
+          continue;
+        }
+      } else if (last - PERSONAL_RESERVE_PCT <= 0) {
+        out(c, `kept for its person (the last ${PERSONAL_RESERVE_PCT}%)`, recoveryAt(c.usage, o.model, o.now), true, true);
+        continue;
+      }
     }
     const u = c.usage && (c.usage.state === "relogin" || o.now - c.usage.at <= READING_MAX_AGE_MS) ? c.usage : null;
     if (u?.state === "relogin") { out(c, "needs re-login", null); continue; }

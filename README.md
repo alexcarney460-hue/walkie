@@ -187,7 +187,7 @@ as a released one.
 
 ## Status
 
-v0.2 pre-release (`v0.2.0-pre.24`, installed by default by the site's installer): macOS on Apple Silicon and Linux (x64,
+v0.2 pre-release (`v0.2.0-pre.25`, installed by default by the site's installer): macOS on Apple Silicon and Linux (x64,
 arm64; Windows through WSL2 as Linux, though a fresh Windows/WSL run is not verified), over Sqwakie Direct or
 Tailscale, and one team can mix the two through a machine that runs both. Pre-release builds skip Intel Macs
 (use the v0.1.x release or build from source).

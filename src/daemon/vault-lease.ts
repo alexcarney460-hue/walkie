@@ -30,6 +30,7 @@ import { SETUP_TOKEN_RE } from "../accounts/vault/vault.ts";
 import { CLAUDE_ACCESS_MIN_LEFT_MS } from "../accounts/vault/claude-access.ts";
 import { isAccessOnly } from "../accounts/vault/codex-access.ts";
 import { CODEX_LEASE_MIN_LEFT_MS } from "../accounts/vault/codex-access.ts";
+import { GOOGLE_LEASE_MIN_LEFT_MS, isGoogleAgyAccessOnly } from "../accounts/vault/google-access.ts";
 import { AccountUsage, DEFAULT_TEAM_POLICY, type TeamPolicy } from "../protocol/accounts.ts";
 import { PERSONAL_RESERVE_PCT } from "../protocol/pool-rules.ts";
 import { ephemeralKey, openLease, sealLease } from "../accounts/vault/seal.ts";
@@ -111,8 +112,8 @@ export const PeerLeaseRes = z.object({
   grant: z.string().regex(/^[0-9a-f]{16}$/),
   gen: z.string().regex(/^[0-9a-f]{0,32}$/),
   /** COMPANY POOL (additive): what the box holds — absent = a Claude setup-token (every older owner). */
-  provider: z.enum(["claude", "codex"]).optional(),
-  /** COMPANY POOL (additive): when a leased Codex access token runs out (its JWT exp), when known. */
+  provider: z.enum(["claude", "codex", "google"]).optional(),
+  /** COMPANY POOL (additive): when a leased Codex or Google Antigravity access token runs out, when known. */
   expires_at: z.number().int().nonnegative().nullable().optional(),
 });
 export type PeerLeaseRes = z.infer<typeof PeerLeaseRes>;
@@ -121,10 +122,10 @@ export const LocalLeaseReq = z.object({
   account: AccountRef, node: z.string().min(1).max(80), agent: AgentRef.optional(),
   launcher: z.string().regex(/^[a-z][a-z0-9-]{0,23}$/).optional(),
   /** What the caller expects back (default claude): a reply of the other kind is refused. */
-  provider: z.enum(["claude", "codex"]).optional(),
+  provider: z.enum(["claude", "codex", "google"]).optional(),
 }).strict();
 
-export const PeerProbeReq = z.object({ account: AccountRef, provider: z.enum(["claude", "codex"]) }).strict();
+export const PeerProbeReq = z.object({ account: AccountRef, provider: z.enum(["claude", "codex", "google"]) }).strict();
 export type PeerProbeReq = z.infer<typeof PeerProbeReq>;
 export const PeerProbeRes = z.object({ ready: z.literal(true) }).strict();
 
@@ -177,6 +178,8 @@ export interface VaultPeerDeps {
   roomLeft?: (id: string, now: number) => number | null;
   /** COMPANY POOL: asks this machine to renew a vault Codex login (its one refresher). */
   renew?: (id: string) => void;
+  /** COMPANY POOL: asks this machine to renew a vault Google Antigravity login synchronously (single-flight). */
+  renewGoogle?: (id: string) => Promise<boolean>;
 }
 
 /** The owner's `vault_sharing` as config.json says it right now (missing / unreadable = off). */
@@ -212,7 +215,9 @@ function eligibleEntry(core: Core, d: VaultPeerDeps, caller: MemberRec, account:
   if (!me) deny("not_ready", "this machine is not in the team", 409);
   const entry = d.vault?.list().find((e) => e.id === account);
   if (entry?.provider === "kimi") deny("not_allowed", "Kimi rotates its token about every 15 minutes; its vault login cannot be leased to another machine", 409);
-  if (!entry || (entry.provider !== "claude" && !(entry.provider === "codex" && d.vault?.codexAccess))) deny("not_found", "no such account in this machine's vault", 404);
+  const canLeaseGoogle = entry?.provider === "google" && !!d.vault?.googleAgyAccess && (d.vault.hasGoogleAgy ? d.vault.hasGoogleAgy(entry.id) : true);
+  if (entry?.provider === "google" && !canLeaseGoogle) deny("not_allowed", "this Google vault entry has no Antigravity login for access-only leasing", 409);
+  if (!entry || (entry.provider !== "claude" && !(entry.provider === "codex" && d.vault?.codexAccess) && !canLeaseGoogle)) deny("not_found", "no such account in this machine's vault", 404);
   const e = entry as VaultEntry;
   if (core.accounts?.accounts.some((a) => a.id === e.id && a.vault_needs_import)) {
     deny("superseded", "a newer login for this account is on this machine; run walkie accounts import to replace the vault copy", 409);
@@ -238,8 +243,18 @@ function eligibleEntry(core: Core, d: VaultPeerDeps, caller: MemberRec, account:
   if (!owner) {
     let room: number | null = null;
     try { room = d.roomLeft?.(e.id, now) ?? null; } catch { room = null; }
-    if (room === null || !Number.isFinite(room)) deny("reserved", `no current usage reading here, so the last ${PERSONAL_RESERVE_PCT}% kept for its person cannot be checked`, 409);
-    if (room - PERSONAL_RESERVE_PCT <= 0) deny("reserved", `the last ${PERSONAL_RESERVE_PCT}% of it is kept for its person`, 409);
+    // Google Antigravity exposes no percentage usage meter (`no_usage_api`); relogin & exhausted marks are still enforced.
+    if (e.provider === "google") {
+      if (room !== null && Number.isFinite(room) && room - PERSONAL_RESERVE_PCT <= 0) {
+        deny("reserved", `the last ${PERSONAL_RESERVE_PCT}% of it is kept for its person`, 409);
+      }
+      const exhausted = core.accounts?.accounts.some((a) => a.id === e.id && a.provider === "google" && a.usage?.state === "exhausted")
+        || (markApplies(mark, e.gen) && mark.state === "exhausted" && (mark.until === null || mark.until > now));
+      if (exhausted) deny("reserved", "this Google account is currently at its limit", 409);
+    } else {
+      if (room === null || !Number.isFinite(room)) deny("reserved", `no current usage reading here, so the last ${PERSONAL_RESERVE_PCT}% kept for its person cannot be checked`, 409);
+      if (room - PERSONAL_RESERVE_PCT <= 0) deny("reserved", `the last ${PERSONAL_RESERVE_PCT}% of it is kept for its person`, 409);
+    }
   }
   return { entry: e, policy: byPool ? "company" : e.policy };
 }
@@ -297,12 +312,18 @@ function probeLeaseUnchecked(core: Core, d: VaultPeerDeps, callerNode: string, c
         return { ready, until: ready && access.expiresAt !== null
           ? Math.min(checkedAt + PROBE_CACHE_MS, access.expiresAt - CODEX_LEASE_MIN_LEFT_MS) : checkedAt + PROBE_CACHE_MS };
       }
+      if (entry.provider === "google") {
+        const access = vault.googleAgyAccess?.(entry.id, checkedAt) ?? null;
+        const ready = !!access && (access.expiresAt === null || access.expiresAt > checkedAt + GOOGLE_LEASE_MIN_LEFT_MS);
+        return { ready, until: ready && access.expiresAt !== null
+          ? Math.min(checkedAt + PROBE_CACHE_MS, access.expiresAt - GOOGLE_LEASE_MIN_LEFT_MS) : checkedAt + PROBE_CACHE_MS };
+      }
       const token = await vault.claudeToken(entry.id);
       return { ready: SETUP_TOKEN_RE.test(token), until: Date.now() + PROBE_CACHE_MS };
     });
     if (!cached || cached.until <= now) return deny("readiness_pending", "lease unavailable", 503);
   }
-  if (!cached.ready) deny(entry.provider === "codex" ? "codex_access_unavailable" : "claude_token_unreadable", "lease unavailable", 503);
+  if (!cached.ready) deny(entry.provider === "codex" ? "codex_access_unavailable" : entry.provider === "google" ? "google_access_unavailable" : "claude_token_unreadable", "lease unavailable", 503);
   return { ready: true };
 }
 
@@ -340,6 +361,21 @@ export async function grantLease(core: Core, d: VaultPeerDeps, callerNode: strin
     }
     secret = access.json;
     expiresAt = access.expiresAt;
+  } else if (e.provider === "google") {
+    // Lease, never copy: access-only antigravity-oauth-token (empty refresh_token, empty email); refresh stays on holder.
+    let access: ReturnType<NonNullable<VaultSource["googleAgyAccess"]>> = null;
+    try { access = (d.vault as VaultSource).googleAgyAccess?.(e.id, now) ?? null; } catch { access = null; }
+    if (!access && d.renewGoogle) {
+      try {
+        const ok = await d.renewGoogle(e.id);
+        if (ok) access = (d.vault as VaultSource).googleAgyAccess?.(e.id, Math.max(now, Date.now())) ?? null;
+      } catch { access = null; }
+    }
+    if (!access) {
+      return deny("unavailable", "the Google Antigravity access token is unreadable or expired and could not be renewed on its home machine", 503);
+    }
+    secret = access.json;
+    expiresAt = access.expiresAt;
   } else {
     try { secret = await (d.vault as VaultSource).claudeToken(e.id); } catch { return deny("unavailable", "the vault could not be read on the owner's machine", 503); }
     if (!SETUP_TOKEN_RE.test(secret)) deny("unavailable", "the owner's vault entry is not a Claude setup-token", 503);
@@ -363,7 +399,9 @@ export async function grantLease(core: Core, d: VaultPeerDeps, callerNode: strin
   const sealed = sealLease(secret, req.epk, req.nonce, leaseContext(e.id, callerNode, core.nodeId));
   return {
     ...sealed, owner: lender.handle, grant, gen: e.gen,
-    ...(e.provider === "codex" ? { provider: "codex" as const, expires_at: expiresAt } : { expires_at: e.expires_at }),
+    ...(e.provider === "codex" ? { provider: "codex" as const, expires_at: expiresAt }
+      : e.provider === "google" ? { provider: "google" as const, expires_at: expiresAt }
+      : { expires_at: e.expires_at }),
   };
 }
 
@@ -383,7 +421,7 @@ function noteUnverifiedLauncher(core: Core, node: string): void {
 export async function requestLease(
   // `node` (pre.4 merge): the owner's roster record, so the caller can pick a transport (Sqwakie Direct included).
   core: Core, call: (addr: { ip: string; port: number }, body: PeerLeaseReq, node: NodeRec) => Promise<PeerLeaseRes>, raw: unknown, now = Date.now(),
-): Promise<{ token?: string; codex_auth?: string; expires_at?: number | null; owner: string; grant: string; gen: string }> {
+): Promise<{ token?: string; codex_auth?: string; google_auth?: string; expires_at?: number | null; owner: string; grant: string; gen: string }> {
   const p = LocalLeaseReq.safeParse(raw);
   if (!p.success) throw new HttpError(400, "invalid", "account (24 hex), node, optional agent and provider");
   const { account, node, agent, launcher } = p.data;
@@ -425,6 +463,12 @@ export async function requestLease(
     core.log.info("vault_lease_received", { account, provider: "codex", from_node: node, ...(agent ? { agent } : {}) });
     return { codex_auth: opened, expires_at: res.expires_at ?? null, owner: res.owner, grant: res.grant, gen: res.gen };
   }
+  if (got === "google") {
+    // Only an access-only Antigravity copy is ever accepted (never a refresh token or email).
+    if (!isGoogleAgyAccessOnly(opened)) throw new HttpError(502, "bad_lease", "the owner's reply is not an access-only Google Antigravity login");
+    core.log.info("vault_lease_received", { account, provider: "google", from_node: node, ...(agent ? { agent } : {}) });
+    return { google_auth: opened, expires_at: res.expires_at ?? null, owner: res.owner, grant: res.grant, gen: res.gen };
+  }
   if (!SETUP_TOKEN_RE.test(opened)) throw new HttpError(502, "bad_lease", "the owner's reply is not a setup-token");
   core.log.info("vault_lease_received", { account, from_node: node, ...(agent ? { agent } : {}) });
   return { token: opened, expires_at: res.expires_at ?? null, owner: res.owner, grant: res.grant, gen: res.gen };
@@ -446,8 +490,9 @@ export function refreshBorrowedUsage(core: Core, d: Pick<VaultPeerDeps, "vault" 
   const me = core.me();
   let entry: VaultEntry | undefined;
   try { entry = me ? d.vault?.list().find((e) => e.id === req.data.account) : undefined; } catch { entry = undefined; }
-  // The same account test a hand-out applies (eligibleEntry): a Claude login, or a Codex one this vault can lease.
-  if (entry && entry.provider !== "claude" && !(entry.provider === "codex" && d.vault?.codexAccess)) entry = undefined;
+  // The same account test a hand-out applies (eligibleEntry): a Claude login, a Codex one, or a Google Antigravity one.
+  const canLeaseGoogle = entry?.provider === "google" && !!d.vault?.googleAgyAccess && (d.vault.hasGoogleAgy ? d.vault.hasGoogleAgy(entry.id) : true);
+  if (entry && entry.provider !== "claude" && !(entry.provider === "codex" && d.vault?.codexAccess) && !canLeaseGoogle) entry = undefined;
   const lent = me && entry ? lending(me, d, caller, entry) : null;
   const key = `${node}:${req.data.account}`;
   const denied = usageDenied.get(core) ?? new Set<string>();

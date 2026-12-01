@@ -742,7 +742,7 @@ export class AgentDiscovery {
       for (const { p } of batch) (this.cache.get(`${p.pid}:${p.startedAt ?? 0}`) as Entry).examinedAt = Date.now();
       try {
         const kids = batch.flatMap(({ p }) => (children.get(p.pid) ?? []).map((k) => k.pid));
-        const loginPids = batch.filter(({ rt }) => rt === "claude-code" || rt === "codex").map(({ p }) => p.pid);
+        const loginPids = batch.filter(({ rt }) => rt === "claude-code" || rt === "codex" || rt === "gemini").map(({ p }) => p.pid);
         const kimiPids = batch.filter(({ rt }) => rt === "kimi").map(({ p }) => p.pid);
         const [env, loginEnv, kimiEnv, tokenEnv] = await Promise.all([
           kids.length ? readWithin(this.provider.envVars(kids, SESSION_VARS), new Map<number, Record<string, string>>()) : Promise.resolve(new Map<number, Record<string, string>>()),

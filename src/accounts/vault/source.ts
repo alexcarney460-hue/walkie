@@ -19,5 +19,8 @@ export function lazyVault(walkieHome: string): VaultSource & { get(): Vault | nu
     },
     codexAccess: (id, now) => get()?.codexAccess(id, now) ?? null,
     codexExpiry: (id) => get()?.codexExpiry(id) ?? null,
+    googleAgyAccess: (id, now) => get()?.googleAgyAccess(id, now) ?? null,
+    googleAgyExpiry: (id) => get()?.googleAgyExpiry(id) ?? null,
+    hasGoogleAgy: (id) => get()?.hasGoogleAgy(id) ?? false,
   };
 }

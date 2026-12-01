@@ -271,7 +271,7 @@ export class PeerClient {
     return this.call(addr, "POST", "/peer/v1/vault/usage", BorrowedUsageRes, { account, grant }, 5_000);
   }
   vaultLease(addr: PeerAddr, body: PeerLeaseReq): Promise<PeerLeaseRes> {
-    return this.call(addr, "POST", "/peer/v1/vault/lease", PeerLeaseRes, body, 10_000);
+    return this.call(addr, "POST", "/peer/v1/vault/lease", PeerLeaseRes, body, 25_000);
   }
   vaultProbe(addr: PeerAddr, body: PeerProbeReq): Promise<{ ready: true }> {
     return this.call(addr, "POST", "/peer/v1/vault/probe", PeerProbeRes, body, 10_000);

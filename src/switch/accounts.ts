@@ -2,17 +2,22 @@
 // the pooled team view (phase 1 readings from every machine, each machine's vault badge and policy, and every wrapped
 // session's lease). When the daemon does not answer, the vault alone, with the last readings the daemon saved in
 // ~/.walkie/accounts.json, the local marks and the local leases.
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { WalkieClient } from "../client/index.ts";
 import { AccountUsage, DEFAULT_TEAM_POLICY, type AccountView, type AccountVault, type ResetClock, type TeamPolicy } from "../protocol/accounts.ts";
 import { activeLeases, markKey, readMarks, readSessionReadings } from "../accounts/leases.ts";
-import type { Candidate } from "../accounts/select.ts";
+import type { Candidate, SelectableProvider } from "../accounts/select.ts";
 import { Vault, type VaultEntry } from "../accounts/vault/vault.ts";
 import { codexFingerprint, codexVaultSuperseded } from "../accounts/vault/import.ts";
 import { codexBaseHome, syncCodexHome } from "../accounts/vault/codex-home.ts";
 import { removeLeaseHome, sweepLeaseHomes, writeLeaseHome } from "../accounts/vault/codex-lease-home.ts";
+import { renewGoogleAgyToken } from "../accounts/vault/google-access.ts";
+import { writeGoogleAgyVaultFiles } from "../accounts/vault/google-home.ts";
+import { removeGoogleLeaseHome, sweepGoogleLeaseHomes, writeGoogleLeaseHome } from "../accounts/vault/google-lease-home.ts";
 import { validClock } from "../accounts/clock.ts";
 import { isPooled, mayLeaseUnder } from "../accounts/pool.ts";
 
@@ -22,22 +27,24 @@ export interface Credentials {
   /** A hand-out's grant id (the lease names it) and the credential generation (marks bind to it). */
   grant?: string;
   gen?: string;
-  /** Codex: the account's CODEX_HOME (a leased one for a pooled login: deleted by `release`). */
+  /** Codex: the account's CODEX_HOME; Google Antigravity: the leased ~/.gemini/walkie-agy-lease-* directory. */
   home?: string;
-  /** Deletes what the credentials left on disk (a leased Codex home); call when the session ended. */
+  /** Google Antigravity: relative --app_data_dir name under ~/.gemini/ for `agy`. */
+  appDataDir?: string;
+  /** Deletes what the credentials left on disk (a leased Codex or Google Antigravity home); call when the session ends. */
   release?: () => void;
 }
 
 export interface AccountSource {
-  gather(provider: "claude" | "codex", now: number): Promise<Candidate[]>;
+  gather(provider: SelectableProvider, now: number): Promise<Candidate[]>;
   credentials(c: Candidate, agent: string | null): Promise<Credentials>;
   /** Vault accounts for this provider exist on this machine (else the wrapper passes straight through). */
-  hasAccounts(provider: "claude" | "codex"): boolean;
+  hasAccounts(provider: SelectableProvider): boolean;
   /**
    * Any account the switcher could use: the local vault, or (round 1, Codex 6) permitted accounts in the owner's other
    * vaults / borrowed ones, found through the daemon — so a machine without a vault of its own still switches.
    */
-  available(provider: "claude" | "codex", now: number): Promise<boolean>;
+  available(provider: SelectableProvider, now: number): Promise<boolean>;
 }
 
 const SavedFile = z.object({ records: z.array(z.object({ id: z.string(), reading: AccountUsage.nullable(), clock: z.unknown().optional() }).passthrough()) }).passthrough();
@@ -53,9 +60,10 @@ function savedRecords(walkieHome: string): z.infer<typeof SavedFile>["records"] 
   }
 }
 
-export function usableEntries(entries: readonly VaultEntry[], walkieHome: string): VaultEntry[] {
+export function usableEntries(entries: readonly VaultEntry[], walkieHome: string, vault?: Vault | null): VaultEntry[] {
   const tracked = savedRecords(walkieHome);
   return entries.filter((entry) => (entry.provider !== "codex" || !!(entry.home && codexFingerprint(entry.home, walkieHome)))
+    && (entry.provider !== "google" || (vault ? vault.hasGoogleAgy(entry.id) : !!(entry.home && existsSync(join(entry.home, "agy-token.json")))))
     && !tracked.some((row) => row.id === entry.id && row.vault !== true
     && row.provider === "codex" && typeof row.dir === "string"
     && codexVaultSuperseded(entry, { provider: "codex", dir: row.dir, isDefault: row.is_default === true }, walkieHome)));
@@ -123,7 +131,7 @@ function verifiedLeases(v: AccountView | undefined): number {
  *     it only when none of the caller's own accounts can be picked. Its leases are informational (0).
  */
 export function candidatesFrom(o: {
-  provider: "claude" | "codex"; entries: readonly VaultEntry[]; pooled: PooledView | null; saved: Map<string, AccountUsage>;
+  provider: SelectableProvider; entries: readonly VaultEntry[]; pooled: PooledView | null; saved: Map<string, AccountUsage>;
   marks: ReturnType<typeof readMarks>; localLeases: Map<string, number>;
   /** What wrapped sessions themselves last reported (session-readings.json). */
   sessions?: Record<string, AccountUsage>;
@@ -219,14 +227,16 @@ export function defaultSource(walkieHome: string, env: NodeJS.ProcessEnv = proce
   return {
     hasAccounts(provider) {
       if (!Vault.exists(walkieHome)) return false;
-      return usableEntries(openVault()?.list() ?? [], walkieHome).some((e) => e.provider === provider);
+      const v = openVault();
+      return usableEntries(v?.list() ?? [], walkieHome, v).some((e) => e.provider === provider);
     },
     async available(provider, now) {
       if (this.hasAccounts(provider)) return true;
       return (await this.gather(provider, now)).length > 0;
     },
     async gather(provider, now) {
-      const entries = usableEntries(openVault()?.list() ?? [], walkieHome);
+      const v = openVault();
+      const entries = usableEntries(v?.list() ?? [], walkieHome, v);
       let pooled: PooledView | null = null;
       try {
         const [acc, me] = await Promise.all([client.accounts(), client.me().catch(() => null)]);
@@ -240,13 +250,22 @@ export function defaultSource(walkieHome: string, env: NodeJS.ProcessEnv = proce
       return candidatesFrom({ provider, entries, pooled, saved: savedReadings(walkieHome, entries), marks: readMarks(walkieHome, now), localLeases, sessions, borrow: borrowOn(walkieHome), clocks: savedClocks(walkieHome, entries) });
     },
     async credentials(c, agent) {
+      const userHome = env.HOME || homedir();
       if (c.source === "peer") {
         // The preferred lender first, then the other holders (one failing machine never blocks a healthy one).
         const nodes = c.nodes?.length ? c.nodes : [c.node as string];
         let r: Awaited<ReturnType<typeof client.vaultLease>> | null = null;
         let last: unknown = null;
         for (const node of nodes) {
-          try { r = await client.vaultLease({ account: c.id, node, ...(agent ? { agent } : {}), ...(c.provider === "codex" ? { provider: "codex" as const } : {}) }); break; } catch (err) { last = err; }
+          try {
+            r = await client.vaultLease({
+              account: c.id,
+              node,
+              ...(agent ? { agent } : {}),
+              ...(c.provider === "codex" || c.provider === "google" ? { provider: c.provider } : {}),
+            });
+            break;
+          } catch (err) { last = err; }
         }
         if (!r) throw last instanceof Error ? last : new Error("no machine holding it could lend it");
         if (c.provider === "codex") {
@@ -255,6 +274,19 @@ export function defaultSource(walkieHome: string, env: NodeJS.ProcessEnv = proce
           sweepLeaseHomes(walkieHome);
           const home = writeLeaseHome(walkieHome, codexBaseHome(walkieHome, env), r.grant, r.codex_auth);
           return { home, grant: r.grant, ...(r.gen ? { gen: r.gen } : {}), release: () => { try { removeLeaseHome(home, walkieHome); } catch { /* swept later */ } } };
+        }
+        if (c.provider === "google") {
+          // COMPANY POOL: a leased (access-only) Google Antigravity login in ~/.gemini/walkie-agy-lease-<grant>.
+          if (!r.google_auth) throw new Error("the owner's machine sent no Google Antigravity login");
+          sweepGoogleLeaseHomes(userHome);
+          const lease = writeGoogleLeaseHome(r.grant, r.google_auth, { home: userHome });
+          return {
+            home: lease.dir,
+            appDataDir: lease.appDataDir,
+            grant: r.grant,
+            ...(r.gen ? { gen: r.gen } : {}),
+            release: () => { try { removeGoogleLeaseHome(lease.dir, userHome); } catch { /* swept later */ } },
+          };
         }
         if (!r.token) throw new Error("the owner's machine sent no token");
         return { token: r.token, grant: r.grant, ...(r.gen ? { gen: r.gen } : {}) };
@@ -265,8 +297,29 @@ export function defaultSource(walkieHome: string, env: NodeJS.ProcessEnv = proce
       if (e.provider === "codex" && e.home && !codexFingerprint(e.home, walkieHome)) {
         throw new Error("the saved Codex login is unreadable; check its vault credential on this machine");
       }
-      if (!usableEntries([e], walkieHome).length) throw new Error("a newer login is on this machine; run walkie accounts import to replace the vault copy");
+      if (!usableEntries([e], walkieHome, v).length) throw new Error("a newer login is on this machine; run walkie accounts import to replace the vault copy");
       if (e.provider === "claude") return { token: await v.claudeToken(e.id) };
+      if (e.provider === "google") {
+        let access = v.googleAgyAccess(e.id, Date.now());
+        if (!access && e.home) {
+          const raw = v.googleAgyAuthText(e.id);
+          if (raw) {
+            const renewed = await renewGoogleAgyToken(raw);
+            if (renewed.ok && renewed.raw) {
+              try { writeGoogleAgyVaultFiles(walkieHome, e.home, renewed.raw); } catch { /* best effort */ }
+              access = v.googleAgyAccess(e.id, Date.now());
+            }
+          }
+        }
+        if (!access) throw new Error("the vault Google Antigravity access token is expired and could not be renewed");
+        sweepGoogleLeaseHomes(userHome);
+        const lease = writeGoogleLeaseHome(randomBytes(8).toString("hex"), access.json, { home: userHome });
+        return {
+          home: lease.dir,
+          appDataDir: lease.appDataDir,
+          release: () => { try { removeGoogleLeaseHome(lease.dir, userHome); } catch { /* swept later */ } },
+        };
+      }
       if (!e.home) throw new Error("the vault Codex account has no home directory");
       syncCodexHome(e.home, codexBaseHome(walkieHome, env));
       return { home: e.home };

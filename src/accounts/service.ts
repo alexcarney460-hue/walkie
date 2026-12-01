@@ -20,7 +20,7 @@ import { scrubMessage } from "../integrations/scrub.ts";
 import type { Logger } from "../daemon/logger.ts";
 import { blockClaudeKeychain, claudeFingerprint, claudeFingerprintFrom, guardedClaudeKeychain, identifyClaude, KEYCHAIN_SERVICE, readClaudeToken, systemKeychain, type KeychainReader } from "./adapters/claude.ts";
 import { codexAuthSnapshot, identifyCodex } from "./adapters/codex.ts";
-import { hasLocalGoogleLogin, identifyGoogle, localColabTokenPath, localGeminiAccountsPath, localGoogleLoginDir } from "./adapters/google.ts";
+import { hasLocalAgyLogin, hasLocalGoogleLogin, identifyGoogle, localAgyLoginDir, localColabTokenPath, localGeminiAccountsPath, localGoogleLoginDir } from "./adapters/google.ts";
 import { ResetAttempts, type Attempt } from "./attempts.ts";
 import {
   keepAside, leftoverCorrupt, LEDGER_FILE, markCorruptChecked, MAX_RECORDS, readAccountsFile, readLedgerFile, writeAccountsFile, writeLedgerFile,
@@ -35,6 +35,10 @@ import { launchCodexAppServer, redeemCodexReset, renewCodexLogin, type AppServer
 import { freshRoomOf } from "./select.ts";
 import { sweepLeaseHomes } from "./vault/codex-lease-home.ts";
 import { sweepSharedCodexSessions } from "./vault/codex-home.ts";
+import { GOOGLE_LEASE_MIN_LEFT_MS, GOOGLE_RENEW_AHEAD_MS, GOOGLE_RENEW_RETRY_MS, renewGoogleAgyToken, type GoogleAgyAccess } from "./vault/google-access.ts";
+import { writeGoogleAgyVaultFiles } from "./vault/google-home.ts";
+import { sweepGoogleLeaseHomes } from "./vault/google-lease-home.ts";
+import { readVaultCredential } from "./vault/vault-path.ts";
 import type { ResetAttemptView } from "../protocol/accounts.ts";
 import { unknownReading, type Identity, type Login, type Reading } from "./types.ts";
 import { activeLeases, clearSessionReading, markApplies, markExcludes, markLifted, readMarks, readSessionReadings, refusalMark, writeMark, writeSessionReading, type Lease } from "./leases.ts";
@@ -85,6 +89,12 @@ export interface VaultSource {
   codexAccess?(id: string, now: number): CodexAccess | null;
   /** COMPANY POOL: when a vault Codex login's access token runs out (null: unreadable), for renewal. */
   codexExpiry?(id: string): number | null;
+  /** COMPANY POOL: a Google Antigravity (`agy`) login's access-only lease copy (never refresh token or email). */
+  googleAgyAccess?(id: string, now: number): GoogleAgyAccess | null;
+  /** When a vaulted Google Antigravity access token runs out (null: unreadable), for renewal. */
+  googleAgyExpiry?(id: string): number | null;
+  /** Whether a vaulted Google entry holds an Antigravity (`agy`) login eligible for access-only leasing. */
+  hasGoogleAgy?(id: string): boolean;
 }
 
 export interface AccountsOptions {
@@ -174,7 +184,7 @@ type DirectResult = PollResult & { fileBacked: boolean };
  * The login a session uses. Any set CLAUDE_CONFIG_DIR / CODEX_HOME is NOT the default login, even when it names the
  * default directory (Opus MED 2): Claude then reads <dir>/.claude.json and its own Keychain item, not ~/.claude.json.
  */
-export function loginFor(s: { runtime: SessionRef["runtime"] | "google"; login_dir?: string }, home: string): Login {
+export function loginFor(s: { runtime: SessionRef["runtime"] | "google"; login_dir?: string }, home: string, allowAgyKeychain?: boolean): Login {
   const def = (name: string) => join(home, name);
   const pick = (name: string): Login => {
     const dir = s.login_dir ? resolve(s.login_dir) : def(name);
@@ -183,7 +193,11 @@ export function loginFor(s: { runtime: SessionRef["runtime"] | "google"; login_d
   if (s.runtime === "claude-code") return pick(".claude");
   if (s.runtime === "codex") return pick(".codex");
   if (s.runtime === "kimi") return { provider: "kimi", dir: s.login_dir ? resolve(s.login_dir) : def(".kimi-code"), isDefault: !s.login_dir };
-  if (s.runtime === "gemini" || s.runtime === "google") return { provider: "google", dir: s.login_dir ? resolve(s.login_dir) : localGoogleLoginDir(home), isDefault: !s.login_dir };
+  if (s.runtime === "gemini") {
+    const dir = s.login_dir ? resolve(s.login_dir) : (hasLocalAgyLogin(home, { allowKeychain: allowAgyKeychain }) ? localAgyLoginDir(home) : localGoogleLoginDir(home));
+    return { provider: "google", dir, isDefault: !s.login_dir };
+  }
+  if (s.runtime === "google") return { provider: "google", dir: s.login_dir ? resolve(s.login_dir) : localGoogleLoginDir(home), isDefault: !s.login_dir };
   return { provider: "grok", dir: def(".grok"), isDefault: true };
 }
 
@@ -239,6 +253,9 @@ export class AccountsService {
   private readonly renewTried = new Map<string, number>();
   private renewalFailures = new Map<string, string>();
   private renewing: Promise<void> | null = null;
+  /** Single-flight on-demand + background renewal promises for vaulted Google Antigravity (`agy`) accounts. */
+  private readonly googleRenewTried = new Map<string, number>();
+  private readonly googleRenewInflight = new Map<string, Promise<boolean>>();
   private lastSweep = 0;
   private readonly remoteFingerprints: () => readonly RemoteFingerprint[];
   private readonly importNoted = new Set<string>();
@@ -314,13 +331,17 @@ export class AccountsService {
 
   // ---- recording -----------------------------------------------------------------
 
+  private get allowAgyKeychain(): boolean {
+    return this.polling && this.keychainSource === systemKeychain;
+  }
+
   private identify(login: Login, now: number): Identity | null {
     if (login.vault && login.provider === "claude") {
       const e = this.vaultEntries.get(login.dir.slice("vault:".length));
       return e ? { provider: "claude", id: e.id, label: e.label, plan: e.plan } : null;
     }
     if (login.provider === "google") {
-      return identifyGoogle(login, this.home, this.walkieHome);
+      return identifyGoogle(login, this.home, this.walkieHome, { allowKeychain: this.allowAgyKeychain });
     }
     const file = login.provider === "claude" ? (login.isDefault ? join(this.home, ".claude.json") : join(login.dir, ".claude.json"))
       : login.provider === "codex" ? join(login.dir, "auth.json")
@@ -364,7 +385,7 @@ export class AccountsService {
     if (rec.login.vault && (rec.identity.provider === "kimi" || rec.identity.provider === "google")) return true; // /me or /userinfo checks the current token on every poll
     if (rec.identity.pending) return true; // a provisional Kimi/Google id is the login itself
     if (rec.identity.provider === "google") {
-      return existsSync(localColabTokenPath(this.home)) || existsSync(localGeminiAccountsPath(this.home));
+      return existsSync(localColabTokenPath(this.home)) || existsSync(localGeminiAccountsPath(this.home)) || hasLocalAgyLogin(this.home, { allowKeychain: this.allowAgyKeychain });
     }
     if (this.currentIdentity(rec.login, now)?.id !== rec.identity.id) return false;
     if (rec.identity.provider === "codex") return !rec.fingerprint || codexFingerprint(rec.login.dir, this.walkieHome) === rec.fingerprint;
@@ -391,7 +412,7 @@ export class AccountsService {
     for (const s of sessions) {
       const wrapped = s.account ? this.records.get(s.account) : undefined;
       if (s.account && !wrapped) continue; // a vault account not synced yet: next pass
-      const login = wrapped?.login ?? loginFor(s, this.home);
+      const login = wrapped?.login ?? loginFor(s, this.home, this.allowAgyKeychain);
       const ident = wrapped ? wrapped.identity : s.token_login ? this.tokenLoginIdentity(login) : this.currentIdentity(login, now);
       if (!ident) continue;
       const list = agentsBy.get(ident.id) ?? [];
@@ -406,7 +427,7 @@ export class AccountsService {
       // The same credential is already represented by its vault record. Claude too (round 7, Kimi): a vault setup-token
       // and a direct login of the same account cannot be told apart by digest, so the vault record stands and only its
       // lastSeen moves; a direct record would otherwise flip with the vault one every discovery pass.
-      if (vaultEntry && !login.vault && (vaultEntry.provider === "claude" || (vaultEntry.provider === "codex" && !superseded))) {
+      if (vaultEntry && !login.vault && (vaultEntry.provider === "claude" || vaultEntry.provider === "google" || (vaultEntry.provider === "codex" && !superseded))) {
         if (prev?.login.vault) this.records.set(ident.id, { ...prev, lastSeen: now, ...(ident.provider === "claude" ? { directLogin: login } : {}) });
         continue;
       }
@@ -500,6 +521,7 @@ export class AccountsService {
       this.sweepLeases();
       if (!this.polling) return;
       this.renewCodexLogins();
+      this.renewGoogleLogins();
       await this.checkClaudeCredentials();
       const isDue = (r: Rec, at: number) => !r.identity.tokenLogin && r.nextAt <= at && (r.notBefore ?? 0) <= at;
       const now = this.clock();
@@ -728,7 +750,7 @@ export class AccountsService {
     const directRead = !!own?.measured && !!own.reading && (own.reading.state === "ok" || own.reading.state === "exhausted");
     const polled = directRead ? own as PollResult : await pollAccount(rec.identity.provider, rec.login, rec.identity, rec.reading, rec.backoffMs, {
       fetch: this.fetchFn, keychain: this.keychain, now, keychainBlockedUntil: this.keychainBlockedUntil, tokenSkips: rec.skips,
-      home: this.home, walkieHome: this.walkieHome,
+      home: this.home, walkieHome: this.walkieHome, allowAgyKeychain: this.allowAgyKeychain,
       ...(rec.identity.provider === "codex" ? { codexVaultRoot: join(this.walkieHome, "vault", "codex") } : {}),
       ...(rec.passiveBlocked ? { passiveBlocked: true } : {}),
       ...(vaultId && this.vault ? { vaultToken: { read: () => (this.vault as VaultSource).claudeToken(vaultId), expiresAt: entry?.expires_at ?? null } } : {}),
@@ -859,39 +881,53 @@ export class AccountsService {
   }
 
   /**
-   * Records a machine's default local Google login (~/.config/colab-cli/token.json or ~/.gemini/google_accounts.json)
-   * even when no `agy`/`gemini` session is currently open, so Sqwakie sees Google accounts and their bundled Colab CCUs.
+   * Records a machine's default local Google login(s) (~/.config/colab-cli/token.json, ~/.gemini/google_accounts.json,
+   * and ~/.gemini/antigravity-cli / Keychain agy login) even when no `agy`/`gemini` session is currently open, so
+   * Sqwakie sees Google accounts and their bundled Colab CCUs accurately.
    */
   private syncLocalGoogle(): void {
-    if (!hasLocalGoogleLogin(this.home)) return;
+    if (!hasLocalGoogleLogin(this.home, { allowKeychain: this.allowAgyKeychain })) return;
     const now = this.clock();
-    const login: Login = { provider: "google", dir: localGoogleLoginDir(this.home), isDefault: true };
-    const ident = this.currentIdentity(login, now);
-    if (!ident) return;
-    const prev = this.records.get(ident.id);
-    if (prev) {
-      if (prev.login.vault) return; // vaulted copy already manages polling for this Google account
-      if (prev.identity.label !== ident.label || prev.login.dir !== login.dir) {
-        this.records.set(ident.id, { ...prev, identity: ident, login, lastSeen: now });
-        this.save();
-        this.publish();
-      }
-      return;
+    const dirs: string[] = [];
+    if (existsSync(localColabTokenPath(this.home)) || existsSync(localGeminiAccountsPath(this.home))) {
+      dirs.push(localGoogleLoginDir(this.home));
     }
-    this.records.set(ident.id, this.withHold({
-      identity: ident,
-      login,
-      agents: [],
-      lastSeen: now,
-      reading: null,
-      nextAt: now,
-      backoffMs: 0,
-      skips: 0,
-      resetClock: [],
-    }, now));
-    this.log.info("account_recorded", { provider: "google", account: ident.id });
-    this.save();
-    this.publish();
+    if (hasLocalAgyLogin(this.home, { allowKeychain: this.allowAgyKeychain })) {
+      const agyDir = localAgyLoginDir(this.home);
+      if (!dirs.includes(agyDir)) dirs.push(agyDir);
+    }
+    let changed = false;
+    for (const dir of dirs) {
+      const login: Login = { provider: "google", dir, isDefault: true };
+      const ident = this.currentIdentity(login, now);
+      if (!ident) continue;
+      const prev = this.records.get(ident.id);
+      if (prev) {
+        if (prev.login.vault) continue; // vaulted copy already manages polling for this Google account
+        if (prev.identity.label !== ident.label || prev.login.dir !== login.dir) {
+          this.records.set(ident.id, { ...prev, identity: ident, login, lastSeen: now });
+          changed = true;
+        }
+        continue;
+      }
+      this.records.set(ident.id, this.withHold({
+        identity: ident,
+        login,
+        agents: [],
+        lastSeen: now,
+        reading: null,
+        nextAt: now,
+        backoffMs: 0,
+        skips: 0,
+        resetClock: [],
+      }, now));
+      this.log.info("account_recorded", { provider: "google", account: ident.id });
+      changed = true;
+    }
+    if (changed) {
+      this.save();
+      this.publish();
+    }
   }
 
   /** Pushes fresh Colab compute telemetry immediately after GoogleComputeService starts/stops/adopts a VM. */
@@ -1296,13 +1332,82 @@ export class AccountsService {
       .finally(() => { this.renewing = null; });
   }
 
-  /** Leased Codex homes whose session process is gone are removed (also swept by the switcher on its next use). */
+  /** Proactive background renewal of vaulted Google Antigravity (`agy`) logins that are lent (own/shared/company pool). */
+  private renewGoogleLogins(): void {
+    const due = [...this.vaultEntries.values()].find((e) =>
+      e.provider === "google"
+      && (e.policy !== "local" || (this.poolOnNow() && !e.personal))
+      && this.googleRenewalEligible(e.id),
+    );
+    if (due) void this.renewGoogleAgy(due.id);
+  }
+
+  private googleRenewalEligible(id: string, force = false): boolean {
+    const e = this.vaultEntries.get(id);
+    if (!e || e.provider !== "google" || !e.home || !this.vault?.hasGoogleAgy?.(id)) return false;
+    const now = this.clock();
+    const mark = readMarks(this.walkieHome, now)[id];
+    if (markApplies(mark, e.gen) && mark.state === "relogin" && markExcludes(mark, null)) return false;
+    if (!force) {
+      const tried = this.googleRenewTried.get(id);
+      if (tried !== undefined && now - tried < GOOGLE_RENEW_RETRY_MS) return false;
+      const expiry = this.vault.googleAgyExpiry?.(id) ?? null;
+      return expiry === null || expiry - now < GOOGLE_RENEW_AHEAD_MS;
+    }
+    return true;
+  }
+
+  /**
+   * Renews one vaulted Google Antigravity (`agy`) login in-place (single-flight). Called both proactively on tick
+   * and on-demand synchronously when a peer requests a lease whose access token is near expiry. Never throws.
+   */
+  renewGoogleAgy(id: string, force = false): Promise<boolean> {
+    const existing = this.googleRenewInflight.get(id);
+    if (existing) return existing;
+    if (!this.googleRenewalEligible(id, force)) return Promise.resolve(false);
+    const e = this.vaultEntries.get(id);
+    if (!e?.home) return Promise.resolve(false);
+    const raw = readVaultCredential(this.walkieHome, "google", e.home, "agy-token.json");
+    if (!raw) return Promise.resolve(false);
+    this.googleRenewTried.set(id, this.clock());
+    const before = this.vault?.googleAgyExpiry?.(id) ?? null;
+    const home = e.home;
+    const gen = e.gen;
+    const p = renewGoogleAgyToken(raw)
+      .then((res) => {
+        if (this.vaultEntries.get(id)?.gen !== gen) return false;
+        let ok = false;
+        let after: number | null = null;
+        if (res.ok && res.raw) {
+          try {
+            writeGoogleAgyVaultFiles(this.walkieHome, home, res.raw);
+            after = this.vault?.googleAgyExpiry?.(id) ?? null;
+            ok = after !== null && after - this.clock() >= GOOGLE_LEASE_MIN_LEFT_MS;
+          } catch {
+            ok = false;
+          }
+        }
+        this.log.info("vault_google_renew", { account: id, ok, before, after, ...(res.error ? { error: scrubMessage(res.error, [], 160) } : {}) });
+        const next = new Map(this.renewalFailures);
+        if (ok) next.delete(id); else next.set(id, gen);
+        this.renewalFailures = next;
+        try { writeRenewalFailures(this.walkieHome, next); } catch { /* best effort */ }
+        this.publish();
+        return ok;
+      })
+      .catch(() => false)
+      .finally(() => { this.googleRenewInflight.delete(id); });
+    this.googleRenewInflight.set(id, p);
+    return p;
+  }
+
+  /** Leased Codex & Google Antigravity homes whose session process is gone are removed (also swept on next use). */
   private sweepLeases(): void {
     const now = this.clock();
     if (now - this.lastSweep < SWEEP_MS) return;
     this.lastSweep = now;
     try {
-      const n = sweepLeaseHomes(this.walkieHome);
+      const n = sweepLeaseHomes(this.walkieHome) + sweepGoogleLeaseHomes(this.home);
       if (n) this.log.info("lease_homes_swept", { count: n });
     } catch (err) {
       this.log.warn("lease_homes_sweep_failed", { err: scrubMessage((err as Error).message, [], 200) });
@@ -1393,7 +1498,11 @@ export class AccountsService {
           usage: r.identity.tokenLogin ? { at: this.clock(), state: "unknown", reason: "token_login", source: "none", windows: [], until: null }
             : withMark(newer(reading, sessions[r.identity.id]) ?? (r.identity.pending ? { at: this.clock(), state: "unknown", reason: "identity_pending", source: "none", windows: [], until: null } : null), marks[r.identity.id], now, this.recordGeneration(r)),
           last_seen: r.lastSeen,
-          ...(r.login.vault && this.vaultEntries.has(r.identity.id) ? { vault: { ...vaultOf(this.vaultEntries.get(r.identity.id) as VaultEntry, this.poolOnNow()),
+          ...(r.login.vault && this.vaultEntries.has(r.identity.id) ? { vault: { ...vaultOf(
+            this.vaultEntries.get(r.identity.id) as VaultEntry,
+            this.poolOnNow(),
+            r.identity.provider === "google" ? (this.vault?.hasGoogleAgy?.(r.identity.id) ?? false) : false,
+          ),
             ...(this.renewalFailures.get(r.identity.id) === this.vaultEntries.get(r.identity.id)?.gen ? { renew_failed: true as const } : {}) } } : {}),
           ...(this.superseded(r) ? { vault_needs_import: true as const } : {}),
           ...(r.identity.provider === "codex" && !r.login.vault && codexFingerprint(r.login.dir, this.walkieHome) ? { fingerprint: codexFingerprint(r.login.dir, this.walkieHome) as string } : {}),
@@ -1521,12 +1630,13 @@ export class AccountsService {
  * The vault badge on the wire. COMPANY POOL: `company: true` while the team's pool is on and its person has not marked
  * it personal (this machine then lends it to every member's machines); `home_at` says which holder lends.
  */
-export function vaultOf(e: VaultEntry, poolOn = false): AccountVault {
+export function vaultOf(e: VaultEntry, poolOn = false, googleAgyLeaseable = false): AccountVault {
+  const poolEligible = e.provider === "claude" || e.provider === "codex" || (e.provider === "google" && googleAgyLeaseable);
   return {
     policy: e.policy, ...(e.policy === "shared" && e.share_with.length ? { share_with: e.share_with.slice(0, 16) } : {}),
     ...(/^[0-9a-f]{1,32}$/.test(e.gen) ? { gen: e.gen } : {}),
     ...(Number.isSafeInteger(e.created_at) && e.created_at > 0 ? { credential_at: e.created_at } : {}),
-    ...(poolOn && !e.personal && e.provider !== "kimi" && e.provider !== "google" ? { company: true as const } : {}),
+    ...(poolOn && !e.personal && poolEligible ? { company: true as const } : {}),
     ...(e.personal ? { personal: true as const } : {}),
     ...(Number.isSafeInteger(e.home_at) && e.home_at > 0 ? { home_at: e.home_at } : {}),
   };

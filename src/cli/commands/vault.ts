@@ -4,17 +4,18 @@
 import { remoteRunToken } from "../../client/remote-run.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, constants, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { z } from "zod";
 import { identifyCodex } from "../../accounts/adapters/codex.ts";
 import { kimiCredentialsPath } from "../../accounts/adapters/kimi.ts";
 import { credHasColabScope, localColabTokenPath, resolveGoogleAccessToken } from "../../accounts/adapters/google.ts";
 import { activeLeases, clearSessionReading, markKey, releaseLease, writeLease, writeMark } from "../../accounts/leases.ts";
 import { accountId, maskEmail } from "../../accounts/mask.ts";
-import { nextFreeOf, selectOwnFirst, type Candidate, type Ranked, type SelectOptions } from "../../accounts/select.ts";
+import { nextFreeOf, selectOwnFirst, type Candidate, type Ranked, type SelectableProvider, type SelectOptions } from "../../accounts/select.ts";
 import { abandonPendingCodexHome, codexBaseHome, finalCodexHome, pendingCodexHome, removeCodexHome, replaceCodexHome } from "../../accounts/vault/codex-home.ts";
 import { finalKimiHome, kimiBaseHome, pendingKimiHome, removeKimiHome } from "../../accounts/vault/kimi-home.ts";
-import { finalGoogleHome, findColabOAuthClientConfig, pendingGoogleHome, removeGoogleHome, writeGoogleVaultFiles } from "../../accounts/vault/google-home.ts";
+import { finalGoogleHome, findColabOAuthClientConfig, pendingGoogleHome, removeGoogleHome, writeGoogleAgyVaultFiles, writeGoogleVaultFiles } from "../../accounts/vault/google-home.ts";
+import { googleAgyExpiry, parseGoogleAgyToken, readLocalAgyToken, renewGoogleAgyToken } from "../../accounts/vault/google-access.ts";
 import { buildColabOAuthUrl, exchangeColabOAuthCode, fetchColabCcuInfo, fetchGoogleUserInfo, type GoogleOAuthCredential } from "../../daemon/compute/google-client.ts";
 import { formatCcu } from "../../protocol/google-compute.ts";
 import { homedir } from "node:os";
@@ -43,14 +44,17 @@ import { EXIT, readStdin, type Ctx } from "../context.ts";
 import { c, pad, safeTerm } from "../format.ts";
 import { openTty, type Tty } from "../tty.ts";
 
-function provider(s: string | undefined): "claude" | "codex" {
-  if (s === "claude" || s === "codex") return s;
-  throw new UsageError("provider must be claude or codex");
+function provider(s: string | undefined): SelectableProvider {
+  if (s === "claude" || s === "codex" || s === "google") return s;
+  if (s === "agy" || s === "gemini") return "google";
+  throw new UsageError("provider must be claude, codex, or google (alias: agy)");
 }
 
-function addProvider(s: string | undefined): VaultProvider {
-  if (s === "kimi" || s === "google") return s;
-  return provider(s);
+function addProvider(s: string | undefined): { prov: VaultProvider; forceAgy: boolean } {
+  if (s === "agy") return { prov: "google", forceAgy: true };
+  if (s === "kimi" || s === "google") return { prov: s, forceAgy: false };
+  if (s === "claude" || s === "codex") return { prov: s, forceAgy: false };
+  throw new UsageError("provider must be claude, codex, kimi, google, or agy");
 }
 
 /**
@@ -283,13 +287,100 @@ export async function addGoogle(
   walkieHome: string,
   fetchFn: typeof fetch = fetch,
   home = process.env.HOME || homedir(),
+  opts: { forceAgy?: boolean } = {},
 ): Promise<VaultEntry> {
   const plan = str(ctx.args, "plan");
   if (plan && !PLAN_RE.test(plan)) throw new UsageError("invalid plan name (e.g. Free, Pro, Pro+, Ultra, AI Pro, AI Ultra)");
+  const forceAgy = opts.forceAgy === true || bool(ctx.args, "agy");
   const forceLogin = bool(ctx.args, "login");
   const tokenFile = str(ctx.args, "token-file");
   const oauthConfigPath = str(ctx.args, "oauth-config");
   const defaultTokenPath = localColabTokenPath(home);
+
+  if (forceAgy) {
+    if (forceLogin) {
+      throw new UsageError("--agy imports an Antigravity CLI (agy) login and cannot be combined with --login");
+    }
+    let agyRaw: string;
+    let agyStored: NonNullable<ReturnType<typeof parseGoogleAgyToken>>;
+    if (tokenFile) {
+      const st = statSync(tokenFile);
+      if (!st.isFile() || st.size > 32 * 1024) throw new UsageError("Antigravity token file is not a regular file or is too large");
+      agyRaw = readFileSync(tokenFile, "utf8");
+      const parsed = parseGoogleAgyToken(agyRaw);
+      if (!parsed) throw new UsageError("Antigravity token file is not a valid antigravity-oauth-token JSON");
+      agyStored = parsed;
+    } else {
+      const local = readLocalAgyToken(home);
+      if (!local) {
+        throw new UsageError("no signed-in Antigravity CLI (agy) account found on this machine (sign in with `agy` first, or pass --token-file <path>)");
+      }
+      agyRaw = local.raw;
+      agyStored = local.stored;
+    }
+    const now = Date.now();
+    const exp = googleAgyExpiry(agyRaw);
+    if ((exp === null || exp < now + 5 * 60_000) && agyStored.token.refresh_token) {
+      const renewed = await renewGoogleAgyToken(agyRaw);
+      if (renewed.ok && renewed.refreshed && renewed.raw) {
+        agyRaw = renewed.raw;
+        agyStored = renewed.refreshed;
+      }
+    }
+    let user;
+    try {
+      user = await fetchGoogleUserInfo(fetchFn, agyStored.token.access_token);
+    } catch {
+      if (!agyStored.token.refresh_token) throw new UsageError("Antigravity access token could not be verified and has no refresh token");
+      const renewed = await renewGoogleAgyToken(agyRaw);
+      if (!renewed.ok || !renewed.refreshed || !renewed.raw) {
+        throw new UsageError(`Antigravity token could not be refreshed (${renewed.error ?? "unknown error"}); sign in again with \`agy\``);
+      }
+      agyRaw = renewed.raw;
+      agyStored = renewed.refreshed;
+      user = await fetchGoogleUserInfo(fetchFn, agyStored.token.access_token);
+    }
+    const id = accountId("google", user.id);
+    const label = maskEmail(user.email) ?? maskEmail(agyStored.id_token_email) ?? "Google account";
+    const existing = vault.get(id);
+    if (existing && (existing.provider !== "google" || !existing.home)) {
+      throw new UsageError("that account ID belongs to another vault credential");
+    }
+    const nextPlan = plan ?? existing?.plan ?? null;
+    if (!bool(ctx.args, "yes") && !(await confirm(tty, `${existing ? "Update Antigravity login for" : "Add Google Antigravity"} ${label}${nextPlan ? ` (${nextPlan})` : ""} in this machine's vault?`))) {
+      throw new UsageError("not added");
+    }
+    const normalizedRaw = JSON.stringify(agyStored, null, 2) + "\n";
+    if (existing?.home) {
+      writeGoogleAgyVaultFiles(walkieHome, existing.home, normalizedRaw, {
+        sub: user.id,
+        label,
+        plan: nextPlan,
+        added_at: now,
+      });
+      return vault.replaceGoogle({ id, expectedGen: existing.gen, label, plan: nextPlan, home: existing.home, now });
+    }
+    const pending = pendingGoogleHome(walkieHome);
+    let currentHome = pending;
+    let done = false;
+    try {
+      writeGoogleAgyVaultFiles(walkieHome, pending, normalizedRaw, {
+        sub: user.id,
+        label,
+        plan: nextPlan,
+        added_at: now,
+      });
+      const final = finalGoogleHome(pending, walkieHome, id);
+      currentHome = final;
+      const entry = vault.addGoogle({ id, label, plan: nextPlan, home: final, now });
+      done = true;
+      return entry;
+    } finally {
+      if (!done) {
+        try { discardFailedVaultHome(walkieHome, "google", currentHome); } catch (err) { ctx.err(c.yellow(`left ${currentHome} in place: ${(err as Error).message}`)); }
+      }
+    }
+  }
 
   let cred: GoogleOAuthCredential;
   let sourcePath = tokenFile ?? defaultTokenPath;
@@ -313,7 +404,7 @@ export async function addGoogle(
   } else {
     const src = tokenFile ?? (existsSync(defaultTokenPath) ? defaultTokenPath : null);
     if (!src) {
-      throw new UsageError("no local Google Colab token found (~/.config/colab-cli/token.json). Run `walkie accounts add google --login` to sign in a Google account, or pass --token-file <path>.");
+      throw new UsageError("no local Google Colab token found (~/.config/colab-cli/token.json). Run `walkie accounts add google --agy` (or `walkie accounts add agy`) to import your Antigravity CLI login, `walkie accounts add google --login` for Colab OAuth, or pass --token-file <path>.");
     }
     const st = statSync(src);
     if (!st.isFile() || st.size > 64 * 1024) throw new UsageError("Google token file is not a regular file or is too large");
@@ -369,7 +460,7 @@ export async function addGoogle(
 }
 
 async function add(ctx: Ctx, walkieHome: string): Promise<number> {
-  const prov = addProvider(need(ctx.args, 1, "provider (claude|codex|kimi|google)"));
+  const { prov, forceAgy } = addProvider(need(ctx.args, 1, "provider (claude|codex|kimi|google|agy)"));
   const tty = prov === "kimi" || (prov === "google" && bool(ctx.args, "login"))
     ? person(ctx, `walkie accounts add ${prov}`)
     : await admitted(ctx, "walkie accounts add");
@@ -378,17 +469,19 @@ async function add(ctx: Ctx, walkieHome: string): Promise<number> {
   try {
     const e = prov === "claude" ? await addClaude(ctx, vault, tty, walkieHome)
       : prov === "codex" ? await addCodex(ctx, vault, tty, walkieHome)
-      : prov === "google" ? await addGoogle(ctx, vault, tty, walkieHome)
+      : prov === "google" ? await addGoogle(ctx, vault, tty, walkieHome, fetch, process.env.HOME || homedir(), { forceAgy })
       : await addKimi(ctx, vault, tty, walkieHome);
     writeMark(walkieHome, e.id, null); // a new credential: what sessions learned about the old one no longer applies
     clearSessionReading(walkieHome, e.id);
     const ks = e.provider === "claude" ? await vault.keyStore() : null;
+    const hasAgy = e.provider === "google" && vault.hasGoogleAgy(e.id);
     ctx.out(`${c.green("added")} ${PROVIDER[e.provider]} ${safeTerm(e.label)} ${c.dim(`(${e.id.slice(0, 8)}, policy ${e.policy}${ks ? `, key in ${ks.kind}` : ""})`)}`);
-    if (e.provider !== "kimi" && e.provider !== "google") ctx.out(c.dim("While the team's company account pool is on (walkie accounts pool), every member's machines can lease it; keep it out with: walkie accounts personal <account>"));
+    if (e.provider !== "kimi" && (e.provider !== "google" || hasAgy)) ctx.out(c.dim("While the team's company account pool is on (walkie accounts pool), every member's machines can lease it; keep it out with: walkie accounts personal <account>"));
     if (ks?.warning) ctx.err(c.yellow(`note: ${ks.warning}`));
     if (e.provider === "codex") ctx.out(c.dim("Codex logins are protected like Codex protects them (a 0600 auth.json in the account's own 0700 directory, not encrypted by Sqwakie); Claude tokens are encrypted."));
     if (e.provider === "kimi") ctx.out(c.dim("Kimi's rotating credential stays in this machine's private vault home; same-machine seats can use it, but no other machine can lease it."));
-    if (e.provider === "google") ctx.out(c.dim("Google OAuth credentials stay in this machine's private vault home (0700/0600); manage bundled Colab GPUs & CCUs with: walkie compute google status"));
+    if (e.provider === "google" && hasAgy) ctx.out(c.dim("Google Antigravity refresh tokens stay on this machine (0700/0600); set `walkie accounts policy <id> own` (or keep the company pool on) so any machine on your network can run `walkie agy` with short-lived access-only tokens."));
+    else if (e.provider === "google") ctx.out(c.dim("Google OAuth credentials stay in this machine's private vault home (0700/0600); manage bundled Colab GPUs & CCUs with: walkie compute google status"));
     if (e.provider !== "kimi" && e.provider !== "google" && !shimsFirst(walkieHome)) ctx.out(c.dim("Sessions switch when started with `walkie claude` / `walkie codex`, or everywhere after: walkie accounts shims install"));
     return EXIT.ok;
   } finally {
@@ -551,7 +644,7 @@ export function selectForCommand(candidates: readonly Candidate[], options: Sele
     waitUntil: requested ? null : nextFree?.at ?? null, nextFree: requested ? null : nextFree } : selected;
 }
 
-async function pickFor(prov: "claude" | "codex", model: string | null, walkieHome: string, account?: string, exclude?: string) {
+async function pickFor(prov: SelectableProvider, model: string | null, walkieHome: string, account?: string, exclude?: string) {
   const src = defaultSource(walkieHome);
   const now = Date.now();
   const candidates = await src.gather(prov, now);
@@ -611,7 +704,7 @@ async function pick(ctx: Ctx, walkieHome: string): Promise<number> {
  * owner's daemon can verify this session like a wrapped one.
  */
 export function execLease(
-  provider: "claude" | "codex", p: { id: string; own: boolean; owner: string | null; source: string; node?: string },
+  provider: SelectableProvider, p: { id: string; own: boolean; owner: string | null; source: string; node?: string },
   creds: { grant?: string }, pid: number, agent: string | undefined,
 ): Parameters<typeof writeLease>[1] {
   return {
@@ -627,8 +720,8 @@ async function exec(ctx: Ctx, walkieHome: string): Promise<number> {
   // account's credential (exec) or decides which program gets one (trust-cli).
   if (remoteRunToken()) throw new UsageError("not in a remote admin run: it runs a program with an account's credential");
   const prov = provider(str(ctx.args, "provider"));
-  const cmd = ctx.args.pos.slice(1);
-  if (!cmd.length) throw new UsageError("usage: walkie accounts exec --provider claude|codex -- <command…>");
+  let cmd = ctx.args.pos.slice(1);
+  if (!cmd.length) throw new UsageError("usage: walkie accounts exec --provider claude|codex|google -- <command…>");
   const { account, exclude } = selectionFlags(ctx);
   const { src, sel } = await pickFor(prov, str(ctx.args, "model") ?? null, walkieHome, account, exclude);
   if (!sel.pick) {
@@ -643,6 +736,17 @@ async function exec(ctx: Ctx, walkieHome: string): Promise<number> {
   if (prov === "claude") {
     for (const k of ["CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]) delete env[k];
     env.CLAUDE_CODE_OAUTH_TOKEN = creds.token as string;
+  } else if (prov === "google") {
+    for (const k of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH", "GOOGLE_GEMINI_BASE_URL"]) delete env[k];
+    env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+    if (creds.appDataDir) {
+      env.WALKIE_AGY_APP_DATA_DIR = creds.appDataDir;
+      const binName = basename(cmd[0] ?? "");
+      if (binName === "agy" && !cmd.slice(1).some((a) => a === "--app_data_dir" || a.startsWith("--app_data_dir="))) {
+        cmd = [cmd[0] as string, "--app_data_dir", creds.appDataDir, ...cmd.slice(1)];
+      }
+    }
+    if (creds.home) env.WALKIE_AGY_LEASE_DIR = creds.home;
   } else {
     env.CODEX_HOME = creds.home as string;
   }

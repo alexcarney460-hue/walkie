@@ -602,6 +602,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
     core.vaultRoomLeft = (id, now) => accounts.roomLeft(id, now);
     core.vaultRefresh = (id) => { accounts.refresh(id); };
     core.vaultRenew = (id) => accounts.renewCodex(id);
+    core.vaultRenewGoogle = (id) => accounts.renewGoogleAgy(id, true);
   }
   if (accounts && discovery) discovery.onScan = (found) => accounts.observe(found);
   accounts?.start();

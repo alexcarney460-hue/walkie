@@ -7,6 +7,11 @@ release notes. A pre-release tag (`vX.Y.Z-pre.N`, like this one) is published as
 
 ## Unreleased
 
+## v0.2.0-pre.25
+
+- Google Antigravity (`agy`) vault & network leasing: add `walkie accounts add google --agy` (alias `add agy`) to store Antigravity OAuth credentials strictly on the vault holder (`0700`/`0600`), auto-renew via isolated `agy models` before expiry and on demand, and lend short-lived access-only tokens (with `refresh_token` and email stripped) over X25519 peer leases across your fleet and company pool.
+- `walkie agy` wrapper & provider selection: run `walkie agy [args…]` or `walkie accounts pick|exec --provider google` (aliases `agy`/`gemini`) on any machine in the network using isolated per-lease `--app_data_dir` directories (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`) that clean up on exit and never touch borrower refresh tokens, while keeping Google Colab CCU tracking and multi-account discovery separated cleanly.
+
 ## v0.2.0-pre.24
 
 - Engaged Google GPUs tracking: cache `/v1/compute/google/state` for 20s (with `?refresh=1` force-refresh and automatic invalidation on start/stop/adopt/keep-alive), surface engaged Google Colab GPUs/TPUs (live breakdown like `1× G4 · 2× L4`, CCU/h burn rate, CCUs remaining, uptime, keep-alive health, and safe two-step Stop / Keep-alive / Adopt actions) directly in Mission Control (Home & Agents and machines, with fleet-replicated peer fallback) and in `walkie who` / `walkie who --json`.

@@ -36,7 +36,7 @@ import { primer, recall } from "./commands/primer.ts";
 import { boardCmd } from "./commands/steward.ts";
 import { browserCmd } from "./commands/browser.ts";
 import { channelsCmd } from "./commands/channels.ts";
-import { wrap } from "./commands/wrap.ts";
+import { wrap, wrapAgy } from "./commands/wrap.ts";
 import { admin, runRemote, splitRemote } from "./commands/admin.ts";
 import { historyCommand } from "./commands/history.ts";
 import { provision } from "./commands/provision.ts";
@@ -105,9 +105,9 @@ team
   ssh enable                               install or repair Sqwakie's SSH service here (macOS, Linux, WSL): one administrator step
   ssh status [--wait] [--json]             is owner SSH ready here: server on, owner key installed, tunnel open (--wait: up to a minute)
 switching accounts at usage limits (your own logins, in this machine's encrypted vault)
-  claude [args…] · codex [args…]           the real CLI, same terminal, resumed on an account with room at a limit
-  accounts add claude|codex|kimi|google    store a login (claude: setup-token; codex/kimi: device login; google: --login or import colab-cli token)
-           [--account <id>] [--email you@x.com] [--plan <name>] [--region global|mainland-cn for kimi] [--login|--token-file f for google]
+  claude [args…] · codex [args…] · agy [args…]   the real CLI on a vaulted or network-leased account (claude/codex auto-switch on limits)
+  accounts add claude|codex|kimi|google|agy  store a login (claude: setup-token; codex/kimi: device login; google: --agy | --login | colab-cli token)
+           [--account <id>] [--email you@x.com] [--plan <name>] [--region global|mainland-cn for kimi] [--agy|--login|--token-file f for google]
   accounts import [--provider claude|codex] [--yes]   import tracked logins on this machine into the vault
   accounts auto-import on|off             let the daemon import new local logins automatically (person-only; off by default)
   accounts vault [--json]                  the vault: accounts, policy, sessions on each
@@ -120,8 +120,8 @@ switching accounts at usage limits (your own logins, in this machine's encrypted
   accounts promote <account>               make this machine's own login of it the one teammates lease from
   accounts --all [--json]                  every machine's accounts: window, used %, reset time, who uses what now
   accounts split [--provider p] [--caps host=n,…] [--json]   suggest seats per login per machine
-  accounts pick --provider claude|codex [--model m] [--account id] [--exclude id] [--json]   choose an account (exit 75: none)
-  accounts exec --provider claude|codex [--account id] [--exclude id] -- <command…>           run a command on the chosen account
+  accounts pick --provider claude|codex|google [--model m] [--account id] [--exclude id] [--json]   choose an account (exit 75: none)
+  accounts exec --provider claude|codex|google [--account id] [--exclude id] -- <command…>           run a command on the chosen account
   accounts shims install|uninstall [--profile]                   make every claude / codex switch (PATH shims)
   accounts allow-proxy on|off              keep HTTP(S)_PROXY for credentialed sessions (off: removed)
   accounts lease-limit                     show hand-out limits for own and teammate machines
@@ -464,6 +464,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   // ACCOUNTS-2: the CLI's own arguments go through untouched (Sqwakie's flag parser never sees them).
   if (cmd === "claude" || cmd === "codex") return wrap(cmd, rest);
+  if (cmd === "agy") return wrapAgy(rest);
   // The seat user helper (admin.ts): root only, through sudo, `seat-admin create <n>` / `destroy <n>` / `pending`.
   if (cmd === "seat-admin") {
     const { runSeatAdmin } = await import("../daemon/seats/admin.ts");

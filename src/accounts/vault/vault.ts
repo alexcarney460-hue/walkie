@@ -19,6 +19,7 @@ import { isAccountLabel, PLAN_RE } from "../../protocol/accounts.ts";
 import { defaultKeyStore, fileKeyStore, type KeyStore } from "./keystore.ts";
 import { aadFor, openAtRest, sealAtRest } from "./seal.ts";
 import { codexAccessOnly, codexLeaseCopy, type CodexAccess } from "./codex-access.ts";
+import { googleAgyExpiry, googleAgyLeaseCopy, type GoogleAgyAccess } from "./google-access.ts";
 import { readVaultCredential } from "./vault-path.ts";
 
 export const VAULT_PROVIDERS = ["claude", "codex", "kimi", "google"] as const;
@@ -301,6 +302,16 @@ export class Vault {
     return this.get(a.id) as VaultEntry;
   }
 
+  /** Rotate/update an existing Google vault entry's credential while keeping its policy and personal flag. */
+  replaceGoogle(a: { id: string; expectedGen: string; label: string; plan: string | null; home: string; now?: number }): VaultEntry {
+    if (!validLabel(a.label)) throw new Error("invalid Google vault credential");
+    const now = a.now ?? Date.now();
+    const changed = this.db.query("UPDATE accounts SET label = ?, plan = ?, home = ?, created_at = ?, gen = ? WHERE id = ? AND provider = 'google' AND gen = ?")
+      .run(a.label, a.plan && PLAN_RE.test(a.plan) ? a.plan : null, a.home, now, randomBytes(8).toString("hex"), a.id, a.expectedGen).changes;
+    if (changed !== 1) throw new Error("Google vault credential changed during replacement");
+    return this.get(a.id) as VaultEntry;
+  }
+
   remove(id: string): VaultEntry | null {
     const e = this.get(id);
     if (!e) return null;
@@ -312,9 +323,11 @@ export class Vault {
     const e = this.get(id);
     if (!e) throw new Error("no such account in the vault");
     if (e.provider === "kimi" && policy !== "local") throw new Error("Kimi's rotating token stays on the machine holding its vault login");
-    if (e.provider === "google" && policy !== "local") throw new Error("Google OAuth refresh tokens stay on the machine holding the vault login");
-    // COMPANY POOL: a Codex login may be lent too — as an access-only lease (codex-access.ts); its refresh token never
-    // leaves this machine, so this machine stays its only refresher.
+    if (e.provider === "google" && policy !== "local" && !this.hasGoogleAgy(id)) {
+      throw new Error("Google OAuth refresh tokens stay on the machine holding the vault login (add an Antigravity login with `walkie accounts add google --agy` for access-only leasing)");
+    }
+    // COMPANY POOL: Codex and Google Antigravity logins may be lent as access-only leases (codex-access.ts /
+    // google-access.ts); refresh tokens never leave this machine, so this machine stays their only refresher.
     const share = policy === "shared" ? [...new Set(shareWith)] : [];
     if (share.some((h) => !HANDLE_RE.test(h))) throw new Error("--with takes teammates' handles (a,b)");
     if (policy === "shared" && !share.length) throw new Error("shared needs --with <handle,…>");
@@ -360,6 +373,30 @@ export class Vault {
     const e = this.get(id);
     if (!e || e.provider !== "codex" || !e.home) return null;
     return readVaultCredential(dirname(this.path), "codex", e.home, "auth.json");
+  }
+
+  /** Whether a vault Google account holds an Antigravity (`agy`) login eligible for access-only leasing. */
+  hasGoogleAgy(id: string): boolean {
+    return this.googleAgyAuthText(id) !== null;
+  }
+
+  /** Access-only lease copy of a vaulted Google Antigravity login (never its refresh token or email). */
+  googleAgyAccess(id: string, now = Date.now()): GoogleAgyAccess | null {
+    const text = this.googleAgyAuthText(id);
+    return text === null ? null : googleAgyLeaseCopy(text, now);
+  }
+
+  /** When a vaulted Google Antigravity access token expires (ms), or null when unreadable. */
+  googleAgyExpiry(id: string): number | null {
+    const text = this.googleAgyAuthText(id);
+    return text === null ? null : googleAgyExpiry(text);
+  }
+
+  /** Reads the vaulted Google Antigravity credential through the checked private vault reader. */
+  googleAgyAuthText(id: string): string | null {
+    const e = this.get(id);
+    if (!e || e.provider !== "google" || !e.home) return null;
+    return readVaultCredential(dirname(this.path), "google", e.home, "agy-token.json");
   }
 
   /** The Claude setup-token, decrypted in memory for one launch / one request. Never logged, never stored elsewhere. */

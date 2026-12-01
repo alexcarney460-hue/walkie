@@ -447,8 +447,8 @@ export class PeerApi {
       return json(refreshBorrowedUsage(core, { vault: core.vault, sharing: core.vaultSharing, teamPolicy: core.teamPolicy }, nodeId, member, await readJson(req, 1024)));
     }
     if (req.method === "POST" && path === "/peer/v1/vault/lease") {
-      // ACCOUNTS-2 phase 3: a setup-token from this machine's vault, if its policy allows the caller (vault-lease.ts).
-      const res = await grantLease(core, { vault: core.vault, sharing: core.vaultSharing, nonces: core.vaultNonces, grants: core.vaultGrants, teamPolicy: core.teamPolicy, roomLeft: core.vaultRoomLeft, renew: core.vaultRenew }, nodeId, member, await readJson(req, 16 * 1024));
+      // ACCOUNTS-2 phase 3: a setup-token or access-only Codex/Google Antigravity lease from this machine's vault (vault-lease.ts).
+      const res = await grantLease(core, { vault: core.vault, sharing: core.vaultSharing, nonces: core.vaultNonces, grants: core.vaultGrants, teamPolicy: core.teamPolicy, roomLeft: core.vaultRoomLeft, renew: core.vaultRenew, renewGoogle: core.vaultRenewGoogle }, nodeId, member, await readJson(req, 16 * 1024));
       return new Response(JSON.stringify(res), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
     if (req.method === "POST" && path === "/peer/v1/vault/probe") {

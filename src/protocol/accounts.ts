@@ -238,7 +238,7 @@ export const MAX_LEASES_PER_NODE = 64;
  */
 export const AccountLease = z.object({
   account: AccountId,
-  provider: z.enum(["claude", "codex", "kimi"]),
+  provider: z.enum(["claude", "codex", "kimi", "google"]),
   agent: AgentRef.optional(),
   since: Ts,
   owner: HandleRef.optional(),
@@ -279,20 +279,23 @@ export function splitAccountsSnapshotForPeer(snap: AccountsSnapshot | null): {
   const googleAccounts = snap.accounts
     .filter((a) => a.provider === "google")
     .slice(0, MAX_PEER_ACCOUNTS_PER_NODE);
-  const hasLegacyPayload = legacyAccounts.length > 0 || (snap.leases?.length ?? 0) > 0 || !!snap.team_policy || googleAccounts.length === 0;
+  const legacyLeases = (snap.leases ?? []).filter((l) => l.provider !== "google");
+  const googleLeases = (snap.leases ?? []).filter((l) => l.provider === "google");
+  const hasLegacyPayload = legacyAccounts.length > 0 || legacyLeases.length > 0 || !!snap.team_policy || (googleAccounts.length === 0 && googleLeases.length === 0);
   return {
     ...(hasLegacyPayload ? {
       accounts: {
         at: snap.at,
         accounts: legacyAccounts,
-        ...(snap.leases?.length ? { leases: snap.leases } : {}),
+        ...(legacyLeases.length ? { leases: legacyLeases } : {}),
         ...(snap.team_policy ? { team_policy: snap.team_policy } : {}),
       },
     } : {}),
-    ...(googleAccounts.length > 0 ? {
+    ...(googleAccounts.length > 0 || googleLeases.length > 0 ? {
       google_accounts: {
         at: snap.at,
         accounts: googleAccounts,
+        ...(googleLeases.length ? { leases: googleLeases } : {}),
       },
     } : {}),
   };

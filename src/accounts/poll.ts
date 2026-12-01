@@ -48,6 +48,8 @@ export interface PollDeps {
   /** User home directory & walkie home directory (for Google local & vaulted credential lookup). */
   home?: string;
   walkieHome?: string;
+  /** Whether local Google Antigravity reads may consult macOS Keychain (disabled when tests inject a mock keychain). */
+  allowAgyKeychain?: boolean;
   /** Revalidate the selected direct Claude identity immediately after its asynchronous credential read. */
   claudeIdentityCurrent?: () => boolean;
   /** The retry state belongs only to this direct credential. */
@@ -269,6 +271,7 @@ export async function pollAccount(provider: AccountProvider, login: Login, ident
         now: d.now,
         home: d.home ?? "",
         walkieHome: d.walkieHome,
+        allowKeychain: d.allowAgyKeychain,
       });
       return res;
     }

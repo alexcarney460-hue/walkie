@@ -14,7 +14,7 @@ export const CLI_MAX_OUTPUT = MAX_REMOTE_OUTPUT;
 
 /** Whole commands walkie_cli never runs, and why. */
 const REFUSED_COMMANDS: Readonly<Record<string, string>> = {
-  claude: "runs Claude Code itself", codex: "runs Codex itself", mcp: "is the MCP server", hook: "is the hook entrypoint",
+  claude: "runs Claude Code itself", codex: "runs Codex itself", agy: "runs Antigravity CLI itself", mcp: "is the MCP server", hook: "is the hook entrypoint",
   daemon: "starts or stops this Sqwakie", update: "replaces this Sqwakie", upgrade: "opens checkout", setup: "is the installer",
   dashboard: "prints a login link (a credential)", mobile: "pairs a phone (a credential)", token: "rotates the local token",
   init: "creates a team", join: "joins a team", license: "changes the plan",

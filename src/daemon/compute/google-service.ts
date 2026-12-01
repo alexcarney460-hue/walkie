@@ -18,6 +18,8 @@ import {
   readGoogleCredential,
   resolveGoogleAccessToken,
 } from "../../accounts/adapters/google.ts";
+import { renewGoogleAgyToken } from "../../accounts/vault/google-access.ts";
+import { writeGoogleAgyVaultFiles } from "../../accounts/vault/google-home.ts";
 import type { VaultSource } from "../../accounts/service.ts";
 import { accountId, maskEmail } from "../../accounts/mask.ts";
 import { writeDurable } from "../../accounts/store.ts";
@@ -110,6 +112,7 @@ interface AccountSource {
   path: string;
   hasColabScope: boolean;
   vaultHome: { walkieHome: string; home: string } | null;
+  agyVaultRaw?: string;
 }
 
 interface AccountProbe {
@@ -322,6 +325,7 @@ export class GoogleComputeService {
           path: loaded.path,
           hasColabScope: loaded.hasColabScope,
           vaultHome: loaded.vaultHome,
+          ...(loaded.agyVaultRaw ? { agyVaultRaw: loaded.agyVaultRaw } : {}),
         });
       }
     }
@@ -389,14 +393,25 @@ export class GoogleComputeService {
       const tok = await resolveGoogleAccessToken(this.fetchFn, src.cred, { path: src.path, now, vaultHome: src.vaultHome });
       accessToken = tok.accessToken;
     } catch (err) {
-      const isRelogin = err instanceof GoogleClientError && (err.code === "unauthorized" || err.code === "invalid_grant");
-      return {
-        src,
-        accessToken: null,
-        view: baseView(isRelogin ? "relogin" : "unknown", err instanceof Error ? err.message.slice(0, 240) : "token error"),
-        ccu: null,
-        assignments: [],
-      };
+      let renewedToken: string | null = null;
+      if (src.agyVaultRaw && src.vaultHome && src.cred.refresh_token) {
+        const renewed = await renewGoogleAgyToken(src.agyVaultRaw);
+        if (renewed.ok && renewed.refreshed && renewed.raw) {
+          try { writeGoogleAgyVaultFiles(src.vaultHome.walkieHome, src.vaultHome.home, renewed.raw); } catch { /* best effort */ }
+          renewedToken = renewed.refreshed.token.access_token;
+        }
+      }
+      if (!renewedToken) {
+        const isRelogin = err instanceof GoogleClientError && (err.code === "unauthorized" || err.code === "invalid_grant");
+        return {
+          src,
+          accessToken: null,
+          view: baseView(isRelogin ? "relogin" : "unknown", err instanceof Error ? err.message.slice(0, 240) : "token error"),
+          ccu: null,
+          assignments: [],
+        };
+      }
+      accessToken = renewedToken;
     }
 
     const run = async (tok: string): Promise<AccountProbe> => {

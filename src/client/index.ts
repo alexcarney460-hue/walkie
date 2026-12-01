@@ -656,11 +656,11 @@ export class WalkieClient {
    * ACCOUNTS-2 phase 3: a Claude setup-token from another machine's vault, for one launch (unix socket only; the
    * owner's machine checks its policy, the reply is sealed to a key this daemon made for this request).
    */
-  /** A hand-out: Claude → `token` (a setup-token); Codex → `codex_auth` (an access-only auth.json, COMPANY POOL). */
-  vaultLease(body: { account: string; node: string; agent?: string; launcher?: string; provider?: "claude" | "codex" }) {
-    return this.request<{ token?: string; codex_auth?: string; expires_at?: number | null; owner: string; grant: string; gen: string }>("POST", "/v1/vault/lease", body, 15_000);
+  /** A hand-out: Claude → `token`; Codex → `codex_auth` (access-only); Google → `google_auth` (access-only Antigravity). */
+  vaultLease(body: { account: string; node: string; agent?: string; launcher?: string; provider?: "claude" | "codex" | "google" }) {
+    return this.request<{ token?: string; codex_auth?: string; google_auth?: string; expires_at?: number | null; owner: string; grant: string; gen: string }>("POST", "/v1/vault/lease", body, 30_000);
   }
-  vaultProbe(body: { account: string; node: string; provider: "claude" | "codex" }) {
+  vaultProbe(body: { account: string; node: string; provider: "claude" | "codex" | "google" }) {
     return this.request<{ ready: true }>("POST", "/v1/vault/probe", body, 15_000);
   }
 
