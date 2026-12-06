@@ -120,7 +120,7 @@ function probeGroupLive(pgid: number): boolean | null {
 async function reapProbeGroup(pgid: number): Promise<boolean> {
   if (process.platform === "darwin") {
     // The leader has exited; a saved PGID may now name an unrelated group.
-    for (let i = 0; i < 25; i++) {
+    for (let i = 0; i < 100; i++) {
       if (probeGroupLive(pgid) === false) return true;
       await new Promise<void>((resolve) => setTimeout(resolve, 10));
     }
@@ -171,16 +171,16 @@ function processInert(pid: number): boolean {
   if (processGone(pid)) return true;
   const ps = Bun.spawnSync(["/bin/ps", "-p", String(pid), "-o", "stat="],
     { stdout: "pipe", stderr: "pipe", timeout: 2_000, env: { PATH: "/bin:/usr/bin", LC_ALL: "C" } });
-  return ps.exitCode === 0 && /^[ZX]/.test(ps.stdout.toString().trim());
+  return (ps.exitCode === 0 && /^[ZX]/.test(ps.stdout.toString().trim())) || processGone(pid);
 }
 function darwinBsdInfo(pid: number): Pick<DarwinProcess, "pid" | "ppid" | "pgid" | "uid" | "stat" | "started"> | null {
   const buffer = new Uint8Array(BSD_INFO_BYTES);
   let bytes = 0;
   try {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       bytes = (procInfo ??= loadProcInfo()).proc_pidinfo(pid, 3, 0, ptr(buffer), buffer.byteLength);
       if (bytes === BSD_INFO_BYTES || processInert(pid)) break;
-      Bun.sleepSync(1);
+      Bun.sleepSync(5);
     }
   } catch (error) {
     if (error instanceof OssProbeFailure) throw error;
@@ -213,7 +213,8 @@ export function darwinInventoryFromPs(output: string): Map<number, DarwinProcess
   const processes = new Map<number, DarwinProcess>();
   for (const line of output.split("\n")) {
     if (!line.trim()) continue;
-    const fields = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
+    // macOS ps prints uid as a signed 32-bit integer, so nobody (4294967294, e.g. /usr/sbin/distnoted) renders as -2.
+    const fields = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
     if (!fields) throw new OssProbeFailure("OSS probe process inventory failed");
     const pid = Number(fields[1]);
     if (/^[ZX]/.test(fields[6]!)) continue;
@@ -461,9 +462,9 @@ export async function probeOssRuntime(binary: string, env: Record<string, string
   const identity = binaryIdentity(binary);
   const check = () => { gate(); if (binaryIdentity(binary) !== identity) throw new Error("OSS binary replaced during preparation"); };
   if (!cache.has(identity)) {
-    const version = await boundedOssProbe(binary, ["--version"], env, signal, 3_000, 32_768, readers); check();
+    const version = await boundedOssProbe(binary, ["--version"], env, signal, 10_000, 32_768, readers); check();
     if (version.trim() !== "codex-cli 0.160.0") throw new Error("unsupported OSS runtime version");
-    const help = await boundedOssProbe(binary, ["exec", "--help"], env, signal, 3_000, 32_768, readers); check();
+    const help = await boundedOssProbe(binary, ["exec", "--help"], env, signal, 10_000, 32_768, readers); check();
     for (const flag of ["--oss", "--local-provider", "--model", "--ignore-user-config", "--sandbox", "--json", "--color", "--skip-git-repo-check"]) {
       if (!help.split(/\s+/).includes(flag)) throw new Error("unsupported OSS runtime flags");
     }

@@ -3,13 +3,15 @@
 // only the allow-listed usage endpoints (http.ts). Returns the reading and when to poll next.
 import { lstatSync, readdirSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { join } from "node:path";
-import type { AccountCompute, AccountProvider, AccountUsage, ResetClock } from "../protocol/accounts.ts";
+import type { AccountCompute, AccountProvider, AccountUsage, CloudUsage, ResetClock } from "../protocol/accounts.ts";
 import { claudeFingerprintFrom, fetchClaudeUsage, readClaudeToken, type KeychainReader } from "./adapters/claude.ts";
 import { fetchCodexUsage, passiveCodexReading, readCodexToken } from "./adapters/codex.ts";
 import { wasCodexSessionsShared } from "./vault/codex-shared.ts";
 import { grokReading, identifyGrok } from "./adapters/grok.ts";
 import { fetchKimiIdentity, fetchKimiUsage, readKimiToken } from "./adapters/kimi.ts";
 import { pollGoogleAccount } from "./adapters/google.ts";
+import { pollKaggleAccount } from "./adapters/kaggle.ts";
+import { pollModalAccount, type ModalRunner } from "./adapters/modal.ts";
 import { errorName, UsageHttpError, type FetchLike } from "./http.ts";
 import { unknownReading, type AccessToken, type Identity, type Login, type Reading } from "./types.ts";
 
@@ -54,6 +56,8 @@ export interface PollDeps {
   claudeIdentityCurrent?: () => boolean;
   /** The retry state belongs only to this direct credential. */
   claudePreviousFingerprint?: string;
+  /** Injectable Modal CLI runner (for tests; defaults to local `modal` binary). */
+  modalRunner?: ModalRunner;
 }
 
 /** A vault setup-token the usage endpoint will not meter is asked again this rarely. */
@@ -67,10 +71,12 @@ export interface PollResult {
   nextInMs: number;
   /** Backoff to carry into the next failure (0 after a success). */
   backoffMs: number;
-  /** Kimi / Google: the verified account the token belongs to. */
+  /** Kimi / Google / Kaggle / Modal: the verified account the token belongs to. */
   identity?: Identity;
   /** Google: bundled Colab compute summary (CCUs, burn rate, active VMs, eligible GPUs/TPUs). */
   compute?: AccountCompute;
+  /** Kaggle / Modal: cloud GPU/compute usage summary (weekly GPU/TPU hours, billing spend/credits, active jobs). */
+  cloudUsage?: CloudUsage;
   keychainBlockedUntil?: number;
   /** A short scrubbed error for the log (never contains the token). */
   error?: string;
@@ -274,6 +280,22 @@ export async function pollAccount(provider: AccountProvider, login: Login, ident
         allowKeychain: d.allowAgyKeychain,
       });
       return res;
+    }
+    if (provider === "kaggle") {
+      return await pollKaggleAccount(login, identity, prev, backoffMs, {
+        fetch: d.fetch,
+        now: d.now,
+        home: d.home ?? "",
+        walkieHome: d.walkieHome,
+      });
+    }
+    if (provider === "modal") {
+      return await pollModalAccount(login, identity, prev, backoffMs, {
+        now: d.now,
+        home: d.home ?? "",
+        walkieHome: d.walkieHome,
+        runner: d.modalRunner,
+      });
     }
     const fresh = identifyGrok(login, d.now) ?? identity;
     return { reading: grokReading(login, fresh, d.now), nextInMs: FAST_POLL_MS, backoffMs: 0 }; // a local log read, no request

@@ -9,13 +9,20 @@ import { z } from "zod";
 import type { TeamPolicy } from "./pool-rules.ts";
 
 export const LEGACY_PROVIDERS = ["claude", "codex", "kimi", "grok"] as const;
-export const PROVIDERS = ["claude", "codex", "kimi", "grok", "google"] as const;
+export const CLOUD_PROVIDERS = ["kaggle", "modal"] as const;
+export const PROVIDERS = ["claude", "codex", "kimi", "grok", "google", "kaggle", "modal"] as const;
 export const AccountProvider = z.enum(PROVIDERS);
 export type AccountProvider = z.infer<typeof AccountProvider>;
 
 export const GOOGLE_ACCELERATORS = ["NONE", "T4", "L4", "G4", "A100", "H100", "V5E1", "V6E1"] as const;
 export const GoogleAccelerator = z.enum(GOOGLE_ACCELERATORS);
 export type GoogleAccelerator = z.infer<typeof GoogleAccelerator>;
+
+export const CLOUD_ACCELERATORS = [
+  "CPU", "GPU", "T4", "P100", "L4", "A10G", "L40S", "A100", "H100", "H200", "B200", "TPU",
+] as const;
+export const CloudAccelerator = z.enum(CLOUD_ACCELERATORS);
+export type CloudAccelerator = z.infer<typeof CloudAccelerator>;
 
 /**
  * Compute bundled with a provider account (Google Colab CCUs & GPU/TPU VMs). Strictly numbers and enums:
@@ -30,6 +37,30 @@ export const AccountCompute = z.object({
   active_accelerators: z.array(GoogleAccelerator).max(64).optional().catch(undefined),
 });
 export type AccountCompute = z.infer<typeof AccountCompute>;
+
+/**
+ * Cloud GPU/compute usage for Kaggle and Modal accounts. Strictly numbers and accelerator enums:
+ * never a token, workspace ID, kernel slug, app name, or raw provider string. Additive on
+ * AccountSummary / PeerVv.cloud_accounts (never sent inside legacy `accounts` or `google_accounts`).
+ */
+export const CloudUsage = z.object({
+  /** Running Kaggle kernel sessions or live Modal containers right now. */
+  active_jobs: z.number().int().min(0).max(512),
+  /** Normalized active/recent accelerator types (e.g. ["H200"], ["T4"]). */
+  accelerators: z.array(CloudAccelerator).max(16).optional().catch(undefined),
+  /** Kaggle weekly GPU hours used / allowed. */
+  gpu_used_h: z.number().min(0).max(10_000).optional().catch(undefined),
+  gpu_limit_h: z.number().min(0).max(10_000).optional().catch(undefined),
+  /** Kaggle weekly TPU hours used / allowed. */
+  tpu_used_h: z.number().min(0).max(10_000).optional().catch(undefined),
+  tpu_limit_h: z.number().min(0).max(10_000).optional().catch(undefined),
+  /** Modal current billing-cycle metered spend, credits applied, net billed USD, and optional credit cap. */
+  metered_usd: z.number().min(0).max(10_000_000).optional().catch(undefined),
+  credits_used_usd: z.number().min(0).max(10_000_000).optional().catch(undefined),
+  billed_usd: z.number().min(0).max(10_000_000).optional().catch(undefined),
+  credit_limit_usd: z.number().min(0).max(10_000_000).optional().catch(undefined),
+});
+export type CloudUsage = z.infer<typeof CloudUsage>;
 
 /** session = the rolling 5-hour window; weekly = the 7-day window; weekly_model = a 7-day window for one model. */
 export const WindowKind = z.enum(["session", "weekly", "weekly_model", "other"]);
@@ -61,17 +92,22 @@ const MAX_TS = 2 ** 45;
 // optional version. So a full email, a secret or an instruction cannot be published, and a peer cannot send one.
 /** maskEmail's output: at most two characters of the local part and of the domain, then the TLD. */
 export const MASKED_EMAIL_RE = /^[A-Za-z0-9]{1,2}\*\*\*@[A-Za-z0-9]{1,2}\*\*\*(?:\.[A-Za-z]{1,6})?$/;
+/** maskHandle's output for providers that expose a username/workspace instead of email (e.g. "ma***99"). */
+export const MASKED_HANDLE_RE = /^[A-Za-z0-9]{1,2}\*\*\*(?:[A-Za-z0-9]{1,2})?$/;
 /** The labels used when there is no email (Token login: a session on an environment token, account unknown). */
-export const PROVIDER_LABELS = ["Claude account", "ChatGPT account", "Kimi account", "Grok account", "Google account", "Token login"] as const;
-export const PLAN_RE = /^(?:Free|Go|Plus|Pro|Pro\+|Ultra|AI Pro|AI Ultra|Max|Max [0-9]{1,3}x|Team|Business|Enterprise|Edu)$/;
-export const MODEL_SCOPE_RE = /^[A-Z][a-z]{1,15}(?: [0-9]{1,2}(?:\.[0-9]{1,2})?)?$/;
+export const PROVIDER_LABELS = [
+  "Claude account", "ChatGPT account", "Kimi account", "Grok account", "Google account",
+  "Kaggle account", "Modal account", "Token login",
+] as const;
+export const PLAN_RE = /^(?:Free|Starter|Go|Plus|Pro|Pro\+|Ultra|AI Pro|AI Ultra|Max|Max [0-9]{1,3}x|Team|Business|Enterprise|Edu)$/;
+export const MODEL_SCOPE_RE = /^[A-Z][A-Za-z]{1,15}(?: [0-9]{1,2}(?:\.[0-9]{1,2})?)?$/;
 const FIXED_LABELS: ReadonlySet<string> = new Set(PROVIDER_LABELS);
 
 export function isAccountLabel(v: string): boolean {
-  return v.length <= 48 && (MASKED_EMAIL_RE.test(v) || FIXED_LABELS.has(v));
+  return v.length <= 48 && (MASKED_EMAIL_RE.test(v) || MASKED_HANDLE_RE.test(v) || FIXED_LABELS.has(v));
 }
 
-const AccountLabel = z.string().max(48).refine(isAccountLabel, "masked email or provider label");
+const AccountLabel = z.string().max(48).refine(isAccountLabel, "masked email, masked handle, or provider label");
 const PlanLabel = z.string().max(24).regex(PLAN_RE);
 const ModelScope = z.string().max(24).regex(MODEL_SCOPE_RE);
 const Ts = z.number().int().nonnegative().max(MAX_TS);
@@ -227,6 +263,8 @@ export const AccountSummary = z.object({
   clock: z.array(ResetClock).max(MAX_CLOCK).optional().catch(undefined),
   /** Bundled account compute summary (Google Colab CCUs & active VMs). Numbers and enums only. */
   compute: AccountCompute.optional().catch(undefined),
+  /** Cloud GPU/compute usage summary (Kaggle weekly GPU/TPU hours, Modal spend/credits & active jobs). */
+  cloud_usage: CloudUsage.optional().catch(undefined),
 });
 export type AccountSummary = z.infer<typeof AccountSummary>;
 
@@ -261,27 +299,69 @@ export const AccountsSnapshot = z.object({
 export type AccountsSnapshot = z.infer<typeof AccountsSnapshot>;
 
 const LEGACY_SET: ReadonlySet<string> = new Set(LEGACY_PROVIDERS);
+const CLOUD_SET: ReadonlySet<string> = new Set(CLOUD_PROVIDERS);
+/** Pre-cloud (`v0.2.0-pre.25` and earlier) validators for `PeerVv.accounts` and `PeerVv.google_accounts`. */
+const PRE_CLOUD_PLAN_RE = /^(?:Free|Go|Plus|Pro|Pro\+|Ultra|AI Pro|AI Ultra|Max|Max [0-9]{1,3}x|Team|Business|Enterprise|Edu)$/;
+const PRE_CLOUD_SCOPE_RE = /^[A-Z][a-z]{1,15}(?: [0-9]{1,2}(?:\.[0-9]{1,2})?)?$/;
+const PRE_CLOUD_FIXED_LABELS: ReadonlySet<string> = new Set([
+  "Claude account", "ChatGPT account", "Kimi account", "Grok account", "Google account", "Token login",
+]);
+
+function preCloudLabel(provider: AccountProvider, label: string): string {
+  if (MASKED_EMAIL_RE.test(label) || PRE_CLOUD_FIXED_LABELS.has(label)) return label;
+  if (provider === "claude") return "Claude account";
+  if (provider === "codex") return "ChatGPT account";
+  if (provider === "kimi") return "Kimi account";
+  if (provider === "grok") return "Grok account";
+  return "Google account";
+}
+
+function sanitizePreCloudSummary(a: AccountSummary): AccountSummary {
+  const plan = a.plan && PRE_CLOUD_PLAN_RE.test(a.plan) ? a.plan : null;
+  const label = preCloudLabel(a.provider, a.label);
+  const usage = a.usage
+    ? {
+        ...a.usage,
+        windows: a.usage.windows.map((w) => ({
+          ...w,
+          scope: w.scope && PRE_CLOUD_SCOPE_RE.test(w.scope) ? w.scope : null,
+        })),
+      }
+    : null;
+  const clock = a.clock?.map((c) => ({
+    ...c,
+    scope: c.scope && PRE_CLOUD_SCOPE_RE.test(c.scope) ? c.scope : null,
+  }));
+  return { ...a, label, plan, usage, ...(clock ? { clock } : {}) };
+}
 
 /**
- * Splits a machine's AccountsSnapshot for `/peer/v1/vv` so pre-Google peers (`v0.2.0-pre.19`..`pre.21`, whose
- * `AccountProvider` enum accepts only claude/codex/kimi/grok) keep accepting `accounts` without dropping the whole
- * list, while upgraded peers merge the additive `google_accounts` snapshot too.
+ * Splits a machine's AccountsSnapshot for `/peer/v1/vv` so pre-Google peers (`v0.2.0-pre.19`..`pre.21`) keep
+ * accepting `accounts`, pre-cloud peers (`v0.2.0-pre.22`..`pre.25`) keep accepting `accounts` + `google_accounts`,
+ * and upgraded peers merge the additive `cloud_accounts` (Kaggle / Modal) snapshot too.
  */
 export function splitAccountsSnapshotForPeer(snap: AccountsSnapshot | null): {
   accounts?: AccountsSnapshot;
   google_accounts?: AccountsSnapshot;
+  cloud_accounts?: AccountsSnapshot;
 } {
   if (!snap) return {};
   const legacyAccounts = snap.accounts
     .filter((a) => LEGACY_SET.has(a.provider))
     .slice(0, MAX_PEER_ACCOUNTS_PER_NODE)
-    .map(({ compute: _compute, ...rest }) => rest);
+    .map(({ compute: _compute, cloud_usage: _cloud, ...rest }) => sanitizePreCloudSummary(rest));
   const googleAccounts = snap.accounts
     .filter((a) => a.provider === "google")
-    .slice(0, MAX_PEER_ACCOUNTS_PER_NODE);
+    .slice(0, MAX_PEER_ACCOUNTS_PER_NODE)
+    .map(({ cloud_usage: _cloud, ...rest }) => sanitizePreCloudSummary(rest));
+  const cloudAccounts = snap.accounts
+    .filter((a) => CLOUD_SET.has(a.provider))
+    .slice(0, MAX_PEER_ACCOUNTS_PER_NODE)
+    .map(({ compute: _compute, ...rest }) => rest);
   const legacyLeases = (snap.leases ?? []).filter((l) => l.provider !== "google");
   const googleLeases = (snap.leases ?? []).filter((l) => l.provider === "google");
-  const hasLegacyPayload = legacyAccounts.length > 0 || legacyLeases.length > 0 || !!snap.team_policy || (googleAccounts.length === 0 && googleLeases.length === 0);
+  const hasLegacyPayload = legacyAccounts.length > 0 || legacyLeases.length > 0 || !!snap.team_policy
+    || (googleAccounts.length === 0 && googleLeases.length === 0 && cloudAccounts.length === 0);
   return {
     ...(hasLegacyPayload ? {
       accounts: {
@@ -296,6 +376,12 @@ export function splitAccountsSnapshotForPeer(snap: AccountsSnapshot | null): {
         at: snap.at,
         accounts: googleAccounts,
         ...(googleLeases.length ? { leases: googleLeases } : {}),
+      },
+    } : {}),
+    ...(cloudAccounts.length > 0 ? {
+      cloud_accounts: {
+        at: snap.at,
+        accounts: cloudAccounts,
       },
     } : {}),
   };
@@ -316,6 +402,8 @@ export interface AccountMachineView {
   clock?: ResetClock[];
   /** Bundled account compute summary reported by this machine (Google Colab CCUs & active VMs). */
   compute?: AccountCompute;
+  /** Cloud GPU/compute usage reported by this machine (Kaggle / Modal). */
+  cloud_usage?: CloudUsage;
 }
 
 /** ACCOUNTS-2: a wrapped session on some machine running on this account. */
@@ -363,6 +451,8 @@ export interface AccountView {
   clock?: ResetClock[];
   /** Bundled account compute summary from the freshest reporting machine (Google Colab CCUs & active VMs). */
   compute?: AccountCompute;
+  /** Cloud GPU/compute usage from the freshest reporting machine (Kaggle / Modal). */
+  cloud_usage?: CloudUsage;
 }
 
 /** What a reset attempt came to. Only "reset" spent one for sure; "unconfirmed" may have. */

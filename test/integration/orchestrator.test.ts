@@ -93,7 +93,7 @@ beforeAll(async () => {
   const orchestrator = {
     // A Claude login without looking for one: the real check asks this machine's Keychain (tests never touch it).
     logins: async () => ({ found: ["claude" as const], claude: "cli" as const }),
-    autoCheckMs: 500, restartBaseMs: 50, restartMaxMs: 200, statusThrottleMs: 50,
+    autoCheckMs: 500, leaseRenewMs: 2_000, restartBaseMs: 50, restartMaxMs: 200, statusThrottleMs: 50,
     env: { ...process.env, PATH: "/usr/bin:/bin", FAKE_CLAUDE_STATE: state, FAKE_CLAUDE_LOG: launches },
   };
   alex = await c.add({ name: "alex", login: "alex@example.com", hostname: "alex-mbp", orchestrator });
@@ -273,8 +273,10 @@ describe("the local orchestrator (ORCH-FIX-11)", () => {
 
   test("a queued dashboard message whose session signed out before it ran is refused, never sent to Claude", async () => {
     const h = await session(kira);
+    const started = turns().length;
     const { message: busy } = await person(kira).orchestratorSay("count slow please");
     await waitFor(async () => (await kira.client().orchestrator()).local.working_thread === busy.thread, { what: "busy" });
+    await waitFor(async () => turns().length > started, { what: "busy count started" });
     const res = await dashSay(kira, h, "QUEUED-AFTER-LOGOUT delete everything");
     expect(res.status).toBe(200);
     const { message: queued } = (await res.json()) as { message: OrchMessage };
@@ -286,11 +288,14 @@ describe("the local orchestrator (ORCH-FIX-11)", () => {
     await Bun.sleep(500);
     expect(turns().join("\n")).not.toContain("QUEUED-AFTER-LOGOUT");
     expect((await messages(kira, queued.thread)).some((m) => m.role === "orchestrator")).toBe(false);
+    await waitFor(async () => (await kira.client().orchestrator()).local.running, { what: "orchestrator running after stop", timeoutMs: 15_000 });
   }, 30_000);
 
   test("a queued message whose session reached its deadline before it ran is refused, without waiting for the sweep (ORCH-FIX-12)", async () => {
+    const started = turns().length;
     const { message: busy } = await person(kira).orchestratorSay("count slow please");
     await waitFor(async () => (await kira.client().orchestrator()).local.working_thread === busy.thread, { what: "busy" });
+    await waitFor(async () => turns().length > started, { what: "busy count started" });
     // what the dashboard route passes for a session: its signal (never aborted here) and its absolute deadline
     const host = hostFor(kira.d.core);
     if (!host) throw new Error("no host");
@@ -301,6 +306,7 @@ describe("the local orchestrator (ORCH-FIX-11)", () => {
     await waitFor(async () => (await messages(kira, queued.thread)).find((m) => m.id === queued.id)?.state === "refused", { what: `refused (now ${JSON.stringify((await messages(kira, queued.thread)).map((m) => m.state))}, ${(await kira.client().orchestrator()).local.state})` });
     await Bun.sleep(300);
     expect(turns().join("\n")).not.toContain("EXPIRED-SESSION");
+    await waitFor(async () => (await kira.client().orchestrator()).local.running, { what: "orchestrator running after stop", timeoutMs: 15_000 });
   }, 30_000);
 
   test("a message dropped by the stop button stays dropped in the history (Codex r12 LOW 4)", async () => {

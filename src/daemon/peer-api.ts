@@ -455,7 +455,7 @@ export class PeerApi {
       return json(await probeLease(core, { vault: core.vault, sharing: core.vaultSharing, nonces: core.vaultNonces,
         teamPolicy: core.teamPolicy, roomLeft: core.vaultRoomLeft }, nodeId, member, await readJson(req, 1024)));
     }
-    if (req.method === "GET" && path === "/peer/v1/events") return json(this.serveEvents(url, member.handle));
+    if (req.method === "GET" && path === "/peer/v1/events") return this.serveEventsResponse(url, member.handle);
     if (req.method === "POST" && path === "/peer/v1/events") return json(await this.receive(req, nodeId));
     if (req.method === "POST" && path === "/peer/v1/roster-request") return json(await this.rosterRequest(req, nodeId));
     if (req.method === "POST" && path === "/peer/v1/ssh/revocation") {
@@ -666,33 +666,42 @@ export class PeerApi {
     return { admitted: true, team, node_id: nodeId };
   }
 
-  /** The event or its stub, as the calling peer may see it (restricted channels, PROTOCOL §3). */
-  private asServed(row: EventRow, peerHandle: string, statusStubs = false): unknown {
-    const r = this.core.roster;
-    if (row.redacted === 1) return JSON.parse(row.json) as unknown;
-    // Only to a peer that accepts status stubs (an older one would refuse the stub and never get past that seq).
+  /**
+   * Serialized JSON of the event or its stub, as the calling peer may see it (restricted channels, PROTOCOL §3).
+   * Avoids re-parsing and re-stringifying rows that are served verbatim (already-redacted stubs, public non-status rows,
+   * and compliant latest statuses), and checks in-memory `isLatestAgentEvent` before running compliance work.
+   */
+  private asServedJson(row: EventRow, peerHandle: string, statusStubs = false): string {
+    if (row.redacted === 1) return row.json;
     if (row.kind === "agent.status") {
+      if (statusStubs && !this.core.store.isLatestAgentEvent(row.id)) {
+        return JSON.stringify(stubOf(JSON.parse(row.json) as Event));
+      }
       const ev = JSON.parse(row.json) as Event;
-      if (!this.core.serveStatusInFull(ev, { legacy: !statusStubs })) return stubOf(ev); // superseded / over-shared
+      if (!this.core.serveStatusInFull(ev, { legacy: !statusStubs })) return JSON.stringify(stubOf(ev));
+      return row.json;
     }
-    if (isRestricted(r, row.channel) && !canSeeChannel(r, row.channel, peerHandle)) return stubOf(JSON.parse(row.json) as Event);
-    return JSON.parse(row.json) as unknown;
+    const r = this.core.roster;
+    if (isRestricted(r, row.channel) && !canSeeChannel(r, row.channel, peerHandle)) {
+      return JSON.stringify(stubOf(JSON.parse(row.json) as Event));
+    }
+    return row.json;
   }
 
   /** R6: a page stops before its serialized size passes PEER_PAGE_BUDGET (always at least one event). */
-  private budgeted(rows: readonly EventRow[], peerHandle: string, statusStubs = false): { events: unknown[] } {
-    const events: unknown[] = [];
+  private budgetedJson(rows: readonly EventRow[], peerHandle: string, statusStubs = false): string {
+    const parts: string[] = [];
     let bytes = 16;
     for (const row of rows) {
-      const served = this.asServed(row, peerHandle, statusStubs);
-      bytes += Buffer.byteLength(JSON.stringify(served)) + 1;
-      if (events.length && bytes > PEER_PAGE_BUDGET) break;
-      events.push(served);
+      const part = this.asServedJson(row, peerHandle, statusStubs);
+      bytes += Buffer.byteLength(part) + 1;
+      if (parts.length && bytes > PEER_PAGE_BUDGET) break;
+      parts.push(part);
     }
-    return { events };
+    return `{"events":[${parts.join(",")}]}`;
   }
 
-  private serveEvents(url: URL, peerHandle: string): { events: unknown[] } {
+  private serveEventsJson(url: URL, peerHandle: string): string {
     const statusStubs = url.searchParams.get("status_stubs") === "1";
     const idsParam = url.searchParams.get("ids");
     if (idsParam !== null) {
@@ -700,7 +709,7 @@ export class PeerApi {
       if (!ids.length || ids.length > MAX_IDS_PER_FETCH || !ids.every((id) => EventId.safeParse(id).success)) {
         throw new HttpError(400, "invalid", `ids must be 1..${MAX_IDS_PER_FETCH} event ids`);
       }
-      return this.budgeted(this.core.store.rowsByIds(ids), peerHandle, statusStubs);
+      return this.budgetedJson(this.core.store.rowsByIds(ids), peerHandle, statusStubs);
     }
     const origin = url.searchParams.get("origin") ?? "";
     if (!NodeId.safeParse(origin).success) throw new HttpError(400, "invalid", "origin must be a node id");
@@ -708,7 +717,18 @@ export class PeerApi {
     const limit = Number(url.searchParams.get("limit") ?? "500");
     if (!Number.isInteger(after) || after < 0) throw new HttpError(400, "invalid", "after must be a non-negative integer");
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new HttpError(400, "invalid", "limit must be 1..500");
-    return this.budgeted(this.core.store.rowsForSync(origin, after, this.core.store.vvOf(origin), limit), peerHandle, statusStubs);
+    return this.budgetedJson(this.core.store.rowsForSync(origin, after, this.core.store.vvOf(origin), limit), peerHandle, statusStubs);
+  }
+
+  private serveEventsResponse(url: URL, peerHandle: string): Response {
+    return new Response(this.serveEventsJson(url, peerHandle), {
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    });
+  }
+
+  /** Object-returning helper preserved for direct unit-test callers (e.g. skills compat). */
+  private serveEvents(url: URL, peerHandle: string): { events: unknown[] } {
+    return JSON.parse(this.serveEventsJson(url, peerHandle)) as { events: unknown[] };
   }
 
   /**

@@ -28,7 +28,6 @@ export interface RecDeps {
 }
 
 const MAX_ROWS = 2_000;
-const CACHE_MS = 2_000;
 
 const nowOf = (d: RecDeps): number => (d.now ?? d.core.clock)();
 
@@ -57,7 +56,7 @@ function ownersOf(core: Core): Set<string> {
 function eventsOf(d: RecDeps, channel: string, since: number): RecEvent[] {
   const rows = d.core.store.db.query<Row, [string, number, number]>(
     `SELECT id, origin, seq, ts, received_at, author_handle, author_agent, json_extract(body, '$.talkie_rec') AS rec FROM events
-     WHERE channel = ? AND ts > ? AND +kind = 'msg.post' AND redacted = 0 AND status = 'ok' AND json_extract(body, '$.talkie_rec.v') = 1
+     WHERE channel = ? AND ts > ? AND kind = 'msg.post' AND redacted = 0 AND status = 'ok' AND json_extract(body, '$.talkie_rec.v') = 1
      ORDER BY ts DESC LIMIT ?`).all(channel, since, MAX_ROWS);
   const out: RecEvent[] = [];
   for (const r of rows) {
@@ -82,20 +81,45 @@ function collapse(recs: readonly Rec[]): Rec[] {
     ? { ...r, status: "superseded" as const, resolved: { status: "superseded" as const, by: r.resolved?.by ?? "walkietalkie", at: r.created_at } } : r));
 }
 
-const caches = new WeakMap<Core, { at: number; recs: Rec[] }>();
+interface RecsCacheEntry {
+  at: number;
+  gen: number;
+  roster: Core["roster"];
+  channelsKey: string;
+  nextExpiryAt: number;
+  nextWindowAt: number;
+  recs: Rec[];
+}
+const caches = new WeakMap<Core, RecsCacheEntry>();
 
-/** Every recommendation this member can see, folded and newest first. Cached for two seconds (and by this daemon's own writes). */
+/**
+ * Every recommendation this member can see, folded and newest first.
+ * Cached by `(store.recsGen, roster, channelsKey)` until a new rec event lands, the roster/channels change, or the
+ * earliest pending recommendation reaches its expiry / read-window edge.
+ */
 export function readRecs(d: RecDeps): Rec[] {
   const now = nowOf(d);
+  const channels = recChannels(d);
+  const channelsKey = channels.join("\u0000");
+  const gen = d.core.store.recsGen;
+  const roster = d.core.roster;
   const hit = caches.get(d.core);
-  if (hit && Math.abs(now - hit.at) < CACHE_MS) return hit.recs;
+  if (hit && hit.gen === gen && hit.roster === roster && hit.channelsKey === channelsKey
+    && now >= hit.at && now < hit.nextExpiryAt && now < hit.nextWindowAt) {
+    return hit.recs;
+  }
   const since = now - READ_WINDOW_MS;
-  const events = recChannels(d).flatMap((channel) => eventsOf(d, channel, since));
+  const events = channels.flatMap((channel) => eventsOf(d, channel, since));
   const recs = collapse(foldRecs(events, {
     owners: ownersOf(d.core), now,
     canAnswer: (handle, rec, e) => !answerBlind(d, handle, rec.audience, rec.project, rec.action, e),
   }));
-  caches.set(d.core, { at: now, recs });
+  let nextExpiryAt = Infinity;
+  for (const r of recs) if (r.status === "pending" && r.expires_at < nextExpiryAt) nextExpiryAt = r.expires_at;
+  let minEventTs = Infinity;
+  for (const e of events) if (e.ts < minEventTs) minEventTs = e.ts;
+  const nextWindowAt = Number.isFinite(minEventTs) ? minEventTs + READ_WINDOW_MS : Infinity;
+  caches.set(d.core, { at: now, gen, roster, channelsKey, nextExpiryAt, nextWindowAt, recs });
   return recs;
 }
 

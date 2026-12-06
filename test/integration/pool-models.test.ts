@@ -14,10 +14,13 @@ let c: Cluster;
 let node: TestNode;
 let hub: FakeHub;
 
+// Match the fixture capture date used by unit tests (test/unit/pool-hf-source.test.ts) so static fixtures don't age out.
+const FIXTURE_NOW = Date.parse("2026-10-01T22:00:00Z");
+
 beforeAll(async () => {
   c = new Cluster();
   hub = fakeHub();
-  node = await c.add({ name: "alex", login: "alex@example.com", hostname: "alex-mbp", pool: { hfFetch: hub.fetch } });
+  node = await c.add({ name: "alex", login: "alex@example.com", hostname: "alex-mbp", pool: { hfFetch: hub.fetch, hfNow: () => FIXTURE_NOW } });
 }, 30_000);
 afterAll(async () => { await c.close(); });
 

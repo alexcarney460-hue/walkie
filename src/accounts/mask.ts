@@ -16,7 +16,7 @@ export function modelScope(s: unknown): string | null {
 }
 
 const PLAN_WORDS: Record<string, string> = {
-  free: "Free", go: "Go", plus: "Plus", pro: "Pro", max: "Max", team: "Team", business: "Business", enterprise: "Enterprise", edu: "Edu",
+  free: "Free", starter: "Starter", go: "Go", plus: "Plus", pro: "Pro", max: "Max", team: "Team", business: "Business", enterprise: "Enterprise", edu: "Edu",
 };
 
 /** A provider plan string ("pro", "Plus") as a known plan word; anything else is null. */
@@ -38,6 +38,16 @@ export function maskEmail(email: unknown): string | null {
   const tld = dot > 0 ? domain.slice(dot + 1).replace(/[^A-Za-z]/g, "").slice(0, 6) : "";
   if (!local || !host) return null;
   return `${local.slice(0, 2)}***@${host.slice(0, 2)}***${tld ? `.${tld}` : ""}`;
+}
+
+/** "alicewalker99" → "al***99", "bob" → "bo***". Never more than two prefix and two suffix chars (only when ≥ 6 chars). */
+export function maskHandle(handle: unknown): string | null {
+  if (typeof handle !== "string") return null;
+  const clean = handle.replace(/[^A-Za-z0-9]/g, "");
+  if (!clean) return null;
+  const prefix = clean.slice(0, clean.length >= 3 ? 2 : 1);
+  const suffix = clean.length >= 6 ? clean.slice(-2) : "";
+  return `${prefix}***${suffix}`;
 }
 
 /** Claude's rate-limit tier ("default_claude_max_20x") or subscription ("max") as a short plan label. */

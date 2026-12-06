@@ -62,6 +62,8 @@ export interface OrchestratorOptions {
   auto?: boolean;
   /** How often the auto-start loop checks logins and the lead (default 15 s). */
   autoCheckMs?: number;
+  /** Leadership lease renewal interval (tests); defaults to autoCheckMs (or 15 s). */
+  leaseRenewMs?: number;
   /** A lead unseen this long is taken over (default 5 min, lead.ts). */
   leadOfflineMs?: number;
   /** The model logins on this machine (tests); default detectLogins (logins.ts). */
@@ -307,7 +309,7 @@ export class OrchestratorHost {
       cleanupFile: join(this.core.paths.home, "orchestrator-uid-cleanup.sqlite"),
       monitorFailure: (reason) => this.monitorFailed(reason),
     });
-    this.leadership = new Leadership({ core: this.core, client: deps.client, renewMs: opts.autoCheckMs,
+    this.leadership = new Leadership({ core: this.core, client: deps.client, renewMs: opts.leaseRenewMs ?? opts.autoCheckMs,
       preferred: () => this.preferredLead(), lost: () => this.leaseLost(),
       canRequest: () => vmMayLead(this.core, this.deps.nodes?.() ?? []) });
     this.core.orchestratorCanAct = () => this.leadership.valid;

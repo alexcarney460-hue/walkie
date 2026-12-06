@@ -3,23 +3,27 @@
 // refused); picking and running a command on the picked account (`exec`) are for scripts and agents too.
 import { remoteRunToken } from "../../client/remote-run.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { z } from "zod";
 import { identifyCodex } from "../../accounts/adapters/codex.ts";
 import { kimiCredentialsPath } from "../../accounts/adapters/kimi.ts";
 import { credHasColabScope, localColabTokenPath, resolveGoogleAccessToken } from "../../accounts/adapters/google.ts";
+import { introspectKaggleToken, localKaggleAccessTokenPath, localKaggleJsonPath, parseKaggleTokenInput } from "../../accounts/adapters/kaggle.ts";
+import { defaultModalRunner, fetchModalTokenInfo, localModalEnvPath, localModalTomlPath, parseModalCredentialInput, readModalVaultMeta, type ModalRunner } from "../../accounts/adapters/modal.ts";
 import { activeLeases, clearSessionReading, markKey, releaseLease, writeLease, writeMark } from "../../accounts/leases.ts";
-import { accountId, maskEmail } from "../../accounts/mask.ts";
+import { accountId, maskEmail, maskHandle } from "../../accounts/mask.ts";
 import { nextFreeOf, selectOwnFirst, type Candidate, type Ranked, type SelectableProvider, type SelectOptions } from "../../accounts/select.ts";
 import { abandonPendingCodexHome, codexBaseHome, finalCodexHome, pendingCodexHome, removeCodexHome, replaceCodexHome } from "../../accounts/vault/codex-home.ts";
 import { finalKimiHome, kimiBaseHome, pendingKimiHome, removeKimiHome } from "../../accounts/vault/kimi-home.ts";
 import { finalGoogleHome, findColabOAuthClientConfig, pendingGoogleHome, removeGoogleHome, writeGoogleAgyVaultFiles, writeGoogleVaultFiles } from "../../accounts/vault/google-home.ts";
+import { finalCloudHome, pendingCloudHome, removeCloudHome, writeCloudVaultFiles } from "../../accounts/vault/cloud-home.ts";
+import { postUsageJson, USAGE_URLS, type FetchLike } from "../../accounts/http.ts";
 import { googleAgyExpiry, parseGoogleAgyToken, readLocalAgyToken, renewGoogleAgyToken } from "../../accounts/vault/google-access.ts";
 import { buildColabOAuthUrl, exchangeColabOAuthCode, fetchColabCcuInfo, fetchGoogleUserInfo, type GoogleOAuthCredential } from "../../daemon/compute/google-client.ts";
 import { formatCcu } from "../../protocol/google-compute.ts";
 import { homedir } from "node:os";
-import { discardFailedVaultHome, secureVaultHomeAfterLogin } from "../../accounts/vault/vault-path.ts";
+import { discardFailedVaultHome, secureVaultHomeAfterLogin, verifyPrivateVaultHome } from "../../accounts/vault/vault-path.ts";
 import { POLICIES, Vault, walkieHomeDir, type Policy, type VaultEntry, type VaultProvider } from "../../accounts/vault/vault.ts";
 import { PLAN_RE } from "../../protocol/accounts.ts";
 import { unswitchedSessions, type UnswitchedSession } from "../../protocol/accounts-format.ts";
@@ -52,9 +56,9 @@ function provider(s: string | undefined): SelectableProvider {
 
 function addProvider(s: string | undefined): { prov: VaultProvider; forceAgy: boolean } {
   if (s === "agy") return { prov: "google", forceAgy: true };
-  if (s === "kimi" || s === "google") return { prov: s, forceAgy: false };
+  if (s === "kimi" || s === "google" || s === "kaggle" || s === "modal") return { prov: s, forceAgy: false };
   if (s === "claude" || s === "codex") return { prov: s, forceAgy: false };
-  throw new UsageError("provider must be claude, codex, kimi, google, or agy");
+  throw new UsageError("provider must be claude, codex, kimi, google, agy, kaggle, or modal");
 }
 
 /**
@@ -459,30 +463,280 @@ export async function addGoogle(
   }
 }
 
+function readSafeTokenFile(path: string, maxBytes: number, requirePrivate: boolean): string {
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, constants.O_RDONLY);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) throw new UsageError(`unreadable token file: ${path}`);
+    if (process.getuid && st.uid !== process.getuid()) throw new UsageError(`refusing token file not owned by current user: ${path}`);
+    if (requirePrivate && (st.mode & 0o077) !== 0) throw new UsageError(`refusing group/world-readable token file (chmod 600): ${path}`);
+    return readFileSync(fd, "utf8");
+  } catch (err) {
+    if (err instanceof UsageError) throw err;
+    throw new UsageError(`cannot read token file: ${path}`);
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
+export async function addKaggle(
+  ctx: Ctx,
+  vault: Vault,
+  tty: Tty,
+  walkieHome: string,
+  fetchFn: FetchLike = fetch,
+  home = homedir(),
+): Promise<VaultEntry> {
+  const tokenFile = str(ctx.args, "token-file");
+  if (tokenFile && remoteRunToken()) {
+    throw new UsageError("--token-file can't be used remotely (the machine's person passes token files there)");
+  }
+  const emailFlag = str(ctx.args, "email");
+  const planFlag = str(ctx.args, "plan");
+  if (planFlag && !PLAN_RE.test(planFlag)) throw new UsageError("--plan must be a known plan name (e.g. Free, Pro)");
+  if (emailFlag && !maskEmail(emailFlag)) throw new UsageError("--email must be a valid email address");
+
+  const readSecretInput = async (): Promise<string> => {
+    if (tokenFile) {
+      if (!existsSync(tokenFile)) throw new UsageError(`Kaggle token file not found: ${tokenFile}`);
+      return readSafeTokenFile(tokenFile, 16 * 1024, false);
+    }
+    if (!process.stdin.isTTY) {
+      const piped = (await stdinWithin()).trim();
+      if (piped) return piped;
+    }
+    if (tty !== AGENT_TTY) {
+      const typed = (await tty.secret("Kaggle API token (KGAT_..., or press Enter to import ~/.kaggle/access_token): ")).trim();
+      if (typed) return typed;
+    }
+    for (const candidate of [localKaggleAccessTokenPath(home), localKaggleJsonPath(home)]) {
+      if (!existsSync(candidate)) continue;
+      return readSafeTokenFile(candidate, 16 * 1024, true);
+    }
+    throw new UsageError("no Kaggle token found; pass --token-file <path>, pipe a KGAT_ token on stdin, or place it at ~/.kaggle/access_token");
+  };
+
+  const raw = await readSecretInput();
+  const cred = parseKaggleTokenInput(raw);
+  if (!cred) throw new UsageError("could not parse Kaggle token (expected a KGAT_ API token or kaggle.json)");
+
+  const info = await introspectKaggleToken(fetchFn, cred);
+  if (!info.active) throw new UsageError("Kaggle rejected that token (inactive or expired)");
+  if (cred.kind === "basic") {
+    const encoded = Buffer.from(`${cred.username}:${cred.key}`).toString("base64");
+    await postUsageJson(fetchFn, USAGE_URLS.kaggleQuota, { Authorization: `Basic ${encoded}` }, {}, cred.key);
+  }
+
+  const subKind: "uid" | "user" = info.userId ? "uid" : "user";
+  const sub = info.userId ?? (info.username ? info.username.toLowerCase() : null);
+  if (!sub) throw new UsageError("Kaggle did not return an account identifier for that token");
+  const id = accountId("kaggle", subKind, sub);
+
+  let maskedEmail = emailFlag ? maskEmail(emailFlag) : null;
+  if (!maskedEmail && !bool(ctx.args, "yes") && tty !== AGENT_TTY) {
+    const entered = (await tty.ask("Account email for label (optional, stored masked; Enter to use masked handle): ")).trim();
+    if (entered) {
+      maskedEmail = maskEmail(entered);
+      if (!maskedEmail) throw new UsageError("invalid email address");
+    }
+  }
+  const existing = vault.get(id);
+  const label = maskedEmail
+    ?? (existing?.label.includes("@") ? existing.label : null)
+    ?? maskHandle(info.username)
+    ?? "Kaggle account";
+  const plan = planFlag ?? existing?.plan ?? null;
+  const now = Date.now();
+  const payload = cred.kind === "bearer"
+    ? { access_token: cred.accessToken }
+    : { username: cred.username, key: cred.key };
+
+  if (existing) {
+    if (existing.provider !== "kaggle" || !existing.home) throw new UsageError(`${label} is already in the vault`);
+    if (!bool(ctx.args, "yes") && !(await confirm(tty, `Replace Kaggle ${label} in this machine's vault?`))) {
+      throw new UsageError("not added");
+    }
+    verifyPrivateVaultHome(walkieHome, "kaggle", existing.home);
+    const updated = vault.replaceKaggle({ id, expectedGen: existing.gen, label, plan, home: existing.home, now });
+    writeCloudVaultFiles(walkieHome, "kaggle", existing.home, payload, { sub, sub_kind: subKind, label, plan, added_at: now });
+    return updated;
+  }
+
+  if (!bool(ctx.args, "yes") && !(await confirm(tty, `Add Kaggle ${label}${plan ? ` (${plan})` : ""} to this machine's vault?`))) {
+    throw new UsageError("not added");
+  }
+
+  const pending = pendingCloudHome(walkieHome, "kaggle");
+  let currentHome = pending;
+  let done = false;
+  try {
+    writeCloudVaultFiles(walkieHome, "kaggle", pending, payload, { sub, sub_kind: subKind, label, plan, added_at: now });
+    const final = finalCloudHome(pending, walkieHome, "kaggle", id);
+    currentHome = final;
+    const entry = vault.addKaggle({ id, label, plan, home: final, now });
+    done = true;
+    return entry;
+  } finally {
+    if (!done) {
+      try { discardFailedVaultHome(walkieHome, "kaggle", currentHome); } catch (err) { ctx.err(c.yellow(`left ${currentHome} in place: ${(err as Error).message}`)); }
+    }
+  }
+}
+
+export async function addModal(
+  ctx: Ctx,
+  vault: Vault,
+  tty: Tty,
+  walkieHome: string,
+  home = homedir(),
+  runner: ModalRunner = defaultModalRunner(home),
+): Promise<VaultEntry> {
+  const tokenFile = str(ctx.args, "token-file");
+  if (tokenFile && remoteRunToken()) {
+    throw new UsageError("--token-file can't be used remotely (the machine's person passes token files there)");
+  }
+  const modalProfile = str(ctx.args, "modal-profile");
+  const emailFlag = str(ctx.args, "email");
+  const planFlag = str(ctx.args, "plan");
+  const creditLimitRaw = str(ctx.args, "credit-limit");
+  if (planFlag && !PLAN_RE.test(planFlag)) throw new UsageError("--plan must be a known plan name (e.g. Starter, Team, Enterprise)");
+  if (emailFlag && !maskEmail(emailFlag)) throw new UsageError("--email must be a valid email address");
+  let creditLimitUsd: number | null | undefined = undefined;
+  if (creditLimitRaw !== undefined) {
+    if (!creditLimitRaw.trim()) throw new UsageError("--credit-limit must be a non-negative USD number (e.g. 30)");
+    const n = Number(creditLimitRaw.trim());
+    if (!Number.isFinite(n) || n < 0 || n > 10_000_000) throw new UsageError("--credit-limit must be a non-negative USD number (e.g. 30)");
+    creditLimitUsd = Math.round(n * 100) / 100;
+  }
+
+  const readCredInput = async () => {
+    if (tokenFile) {
+      if (!existsSync(tokenFile)) throw new UsageError(`Modal token file not found: ${tokenFile}`);
+      return parseModalCredentialInput(readSafeTokenFile(tokenFile, 64 * 1024, false), modalProfile);
+    }
+    if (!process.stdin.isTTY) {
+      const piped = (await stdinWithin()).trim();
+      if (piped) return parseModalCredentialInput(piped, modalProfile);
+    }
+    if (tty !== AGENT_TTY && !modalProfile) {
+      const tokenId = (await tty.secret("Modal token ID (ak-..., or press Enter to import ~/.modal.toml / ~/keys/modal-token.env): ")).trim();
+      if (tokenId) {
+        const tokenSecret = (await tty.secret("Modal token secret (as-...): ")).trim();
+        if (!tokenSecret) throw new UsageError("Modal token secret is required");
+        return parseModalCredentialInput(JSON.stringify({ token_id: tokenId, token_secret: tokenSecret }));
+      }
+    }
+    const candidates: Array<{ path: string; requirePrivate: boolean }> = modalProfile
+      ? [{ path: localModalTomlPath(home), requirePrivate: false }]
+      : [
+          { path: localModalTomlPath(home), requirePrivate: false },
+          { path: localModalEnvPath(home), requirePrivate: true },
+        ];
+    for (const candidate of candidates) {
+      if (!existsSync(candidate.path)) continue;
+      const parsed = parseModalCredentialInput(readSafeTokenFile(candidate.path, 64 * 1024, candidate.requirePrivate), modalProfile);
+      if (parsed) return parsed;
+    }
+    return null;
+  };
+
+  const cred = await readCredInput();
+  if (!cred) {
+    throw new UsageError("no Modal token found; pass --token-file <path>, pipe MODAL_TOKEN_ID/MODAL_TOKEN_SECRET on stdin, or configure ~/.modal.toml");
+  }
+
+  const infoRes = await fetchModalTokenInfo(cred, runner);
+  if (!infoRes.ok) {
+    throw new UsageError(`could not verify Modal token: ${infoRes.error}`);
+  }
+  const sub = infoRes.info.workspaceId ?? createHash("sha256").update(cred.tokenId).digest("hex").slice(0, 16);
+  const id = accountId("modal", "ws", sub);
+
+  let maskedEmail = emailFlag ? maskEmail(emailFlag) : null;
+  if (!maskedEmail && !bool(ctx.args, "yes") && tty !== AGENT_TTY) {
+    const entered = (await tty.ask("Account email for label (optional, stored masked; Enter to use masked workspace): ")).trim();
+    if (entered) {
+      maskedEmail = maskEmail(entered);
+      if (!maskedEmail) throw new UsageError("invalid email address");
+    }
+  }
+  const existing = vault.get(id);
+  const existingMeta = existing?.home
+    ? readModalVaultMeta({ provider: "modal", dir: existing.home, isDefault: false, vault: true }, walkieHome)
+    : null;
+  const effectiveCreditLimit = creditLimitUsd !== undefined ? creditLimitUsd : (existingMeta?.credit_limit_usd ?? null);
+  const label = maskedEmail
+    ?? (existing?.label.includes("@") ? existing.label : null)
+    ?? maskHandle(infoRes.info.workspaceName ?? infoRes.info.userName)
+    ?? "Modal account";
+  const plan = planFlag ?? existing?.plan ?? null;
+  const now = Date.now();
+  const payload = { token_id: cred.tokenId, token_secret: cred.tokenSecret };
+  const meta = { sub, sub_kind: "ws" as const, label, plan, ...(effectiveCreditLimit !== null ? { credit_limit_usd: effectiveCreditLimit } : {}), added_at: now };
+
+  if (existing) {
+    if (existing.provider !== "modal" || !existing.home) throw new UsageError(`${label} is already in the vault`);
+    if (!bool(ctx.args, "yes") && !(await confirm(tty, `Replace Modal ${label} in this machine's vault?`))) {
+      throw new UsageError("not added");
+    }
+    verifyPrivateVaultHome(walkieHome, "modal", existing.home);
+    const updated = vault.replaceModal({ id, expectedGen: existing.gen, label, plan, home: existing.home, now });
+    writeCloudVaultFiles(walkieHome, "modal", existing.home, payload, meta);
+    return updated;
+  }
+
+  if (!bool(ctx.args, "yes") && !(await confirm(tty, `Add Modal ${label}${plan ? ` (${plan})` : ""}${effectiveCreditLimit ? ` · $${effectiveCreditLimit}/mo credits` : ""} to this machine's vault?`))) {
+    throw new UsageError("not added");
+  }
+
+  const pending = pendingCloudHome(walkieHome, "modal");
+  let currentHome = pending;
+  let done = false;
+  try {
+    writeCloudVaultFiles(walkieHome, "modal", pending, payload, meta);
+    const final = finalCloudHome(pending, walkieHome, "modal", id);
+    currentHome = final;
+    const entry = vault.addModal({ id, label, plan, home: final, now });
+    done = true;
+    return entry;
+  } finally {
+    if (!done) {
+      try { discardFailedVaultHome(walkieHome, "modal", currentHome); } catch (err) { ctx.err(c.yellow(`left ${currentHome} in place: ${(err as Error).message}`)); }
+    }
+  }
+}
+
 async function add(ctx: Ctx, walkieHome: string): Promise<number> {
-  const { prov, forceAgy } = addProvider(need(ctx.args, 1, "provider (claude|codex|kimi|google|agy)"));
+  const { prov, forceAgy } = addProvider(need(ctx.args, 1, "provider (claude|codex|kimi|google|agy|kaggle|modal)"));
   const tty = prov === "kimi" || (prov === "google" && bool(ctx.args, "login"))
     ? person(ctx, `walkie accounts add ${prov}`)
     : await admitted(ctx, "walkie accounts add");
   if (prov === "kimi" && tty === AGENT_TTY) throw new UsageError("Kimi login requires this machine's person at a terminal");
   const vault = Vault.open(walkieHome);
   try {
+    const home = process.env.HOME || homedir();
     const e = prov === "claude" ? await addClaude(ctx, vault, tty, walkieHome)
       : prov === "codex" ? await addCodex(ctx, vault, tty, walkieHome)
-      : prov === "google" ? await addGoogle(ctx, vault, tty, walkieHome, fetch, process.env.HOME || homedir(), { forceAgy })
+      : prov === "google" ? await addGoogle(ctx, vault, tty, walkieHome, fetch, home, { forceAgy })
+      : prov === "kaggle" ? await addKaggle(ctx, vault, tty, walkieHome, fetch, home)
+      : prov === "modal" ? await addModal(ctx, vault, tty, walkieHome, home)
       : await addKimi(ctx, vault, tty, walkieHome);
     writeMark(walkieHome, e.id, null); // a new credential: what sessions learned about the old one no longer applies
     clearSessionReading(walkieHome, e.id);
     const ks = e.provider === "claude" ? await vault.keyStore() : null;
     const hasAgy = e.provider === "google" && vault.hasGoogleAgy(e.id);
+    const isCloud = e.provider === "kaggle" || e.provider === "modal";
     ctx.out(`${c.green("added")} ${PROVIDER[e.provider]} ${safeTerm(e.label)} ${c.dim(`(${e.id.slice(0, 8)}, policy ${e.policy}${ks ? `, key in ${ks.kind}` : ""})`)}`);
-    if (e.provider !== "kimi" && (e.provider !== "google" || hasAgy)) ctx.out(c.dim("While the team's company account pool is on (walkie accounts pool), every member's machines can lease it; keep it out with: walkie accounts personal <account>"));
+    if (!isCloud && e.provider !== "kimi" && (e.provider !== "google" || hasAgy)) ctx.out(c.dim("While the team's company account pool is on (walkie accounts pool), every member's machines can lease it; keep it out with: walkie accounts personal <account>"));
     if (ks?.warning) ctx.err(c.yellow(`note: ${ks.warning}`));
     if (e.provider === "codex") ctx.out(c.dim("Codex logins are protected like Codex protects them (a 0600 auth.json in the account's own 0700 directory, not encrypted by Sqwakie); Claude tokens are encrypted."));
     if (e.provider === "kimi") ctx.out(c.dim("Kimi's rotating credential stays in this machine's private vault home; same-machine seats can use it, but no other machine can lease it."));
     if (e.provider === "google" && hasAgy) ctx.out(c.dim("Google Antigravity refresh tokens stay on this machine (0700/0600); set `walkie accounts policy <id> own` (or keep the company pool on) so any machine on your network can run `walkie agy` with short-lived access-only tokens."));
     else if (e.provider === "google") ctx.out(c.dim("Google OAuth credentials stay in this machine's private vault home (0700/0600); manage bundled Colab GPUs & CCUs with: walkie compute google status"));
-    if (e.provider !== "kimi" && e.provider !== "google" && !shimsFirst(walkieHome)) ctx.out(c.dim("Sessions switch when started with `walkie claude` / `walkie codex`, or everywhere after: walkie accounts shims install"));
+    if (e.provider === "kaggle") ctx.out(c.dim("Kaggle API tokens stay in this machine's private vault home (0700/0600); weekly GPU/TPU quota and active kernels are polled automatically."));
+    if (e.provider === "modal") ctx.out(c.dim("Modal API tokens stay in this machine's private vault home (0700/0600); billing spend, credits, and active containers are polled automatically."));
+    if (!isCloud && e.provider !== "kimi" && e.provider !== "google" && !shimsFirst(walkieHome)) ctx.out(c.dim("Sessions switch when started with `walkie claude` / `walkie codex`, or everywhere after: walkie accounts shims install"));
     return EXIT.ok;
   } finally {
     tty.close();
@@ -536,7 +790,7 @@ async function autoImport(ctx: Ctx, walkieHome: string): Promise<number> {
   } finally { tty.close(); }
 }
 
-const PROVIDER: Record<VaultProvider, string> = { claude: "Claude", codex: "Codex", kimi: "Kimi", google: "Google" };
+const PROVIDER: Record<VaultProvider, string> = { claude: "Claude", codex: "Codex", kimi: "Kimi", google: "Google", kaggle: "Kaggle", modal: "Modal" };
 
 
 // ---- remove / policy / vault ------------------------------------------------------------------
@@ -552,7 +806,8 @@ async function remove(ctx: Ctx, walkieHome: string): Promise<number> {
     const base = e.provider === "kimi" ? kimiBaseHome(walkieHome) : codexBaseHome(walkieHome);
     const moved = e.provider === "codex" && e.home ? removeCodexHome(e.home, walkieHome, { move: bool(ctx.args, "move"), baseHome: base }).moved
       : e.provider === "kimi" && e.home ? removeKimiHome(e.home, walkieHome, { move: bool(ctx.args, "move"), baseHome: base }).moved
-      : e.provider === "google" && e.home ? removeGoogleHome(e.home, walkieHome).moved : [];
+      : e.provider === "google" && e.home ? removeGoogleHome(e.home, walkieHome).moved
+      : (e.provider === "kaggle" || e.provider === "modal") && e.home ? removeCloudHome(e.home, walkieHome, e.provider).moved : [];
     if (moved.length) ctx.out(c.dim(`moved ${moved.join(", ")} into ${base}`));
     vault.remove(e.id);
     writeMark(walkieHome, e.id, null);

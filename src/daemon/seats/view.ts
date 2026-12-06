@@ -22,9 +22,18 @@ interface SeatsCacheEntry {
 }
 const seatsViewCache = new WeakMap<Core, SeatsCacheEntry>();
 
+interface HostAvailCacheEntry {
+  gen: number;
+  handle: string | null;
+  byNode: Map<string, { member: boolean; availability: HostAvailability | undefined }>;
+}
+const hostAvailCache = new WeakMap<Core, HostAvailCacheEntry>();
+
 /**
  * A host's availability: this machine's own from its seats host; another's from its latest host post in its seats
  * channel (only its own daemon speaks for it), when I am a member there; undefined when it never said.
+ * Remote hosts' availability is cached by `(seatsGen, handle, channelMembership)` so polling `GET /v1/seats` every 2 s
+ * never re-scans `seats-*` channels in SQLite when nothing in them changed.
  */
 export function hostAvailability(core: Core, node: string): HostAvailability | undefined {
   if (node === core.nodeId) {
@@ -33,16 +42,28 @@ export function hostAvailability(core: Core, node: string): HostAvailability | u
   }
   const channel = seatsChannel(node);
   const me = core.myHandle();
-  if (!me || !core.roster.channels.get(channel)?.members?.includes(me)) return undefined;
+  const isMember = !!(me && core.roster.channels.get(channel)?.members?.includes(me));
+  if (!isMember) return undefined;
+  const gen = core.store.seatsGen;
+  let cached = hostAvailCache.get(core);
+  if (!cached || cached.gen !== gen || cached.handle !== me) {
+    cached = { gen, handle: me, byNode: new Map() };
+    hostAvailCache.set(core, cached);
+  }
+  const hit = cached.byNode.get(node);
+  if (hit && hit.member === isMember) return hit.availability;
+  let availability: HostAvailability | undefined;
   for (const row of core.store.queryEvents({ channel, kinds: ["msg.post"], agents: [SEATS_AGENT], roots: true, limit: 50 })) {
     const ev = JSON.parse(row.json) as Event;
     if (ev.origin !== node || ev.author.agent !== SEATS_AGENT) continue;
     const s = seatOf(ev.body);
     if (s?.op !== "host") continue;
     const { op: _op, v: _v, ...a } = s;
-    return a;
+    availability = a;
+    break;
   }
-  return undefined;
+  cached.byNode.set(node, { member: isMember, availability });
+  return availability;
 }
 
 /** Hosts: machines whose `seats` status is live, plus any whose seats channel I can see. */

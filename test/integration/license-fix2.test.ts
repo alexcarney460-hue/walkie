@@ -76,7 +76,7 @@ test("two machines enabling different connectors at once on Free: exactly one wi
   expect((await loser.client().configureIntegration(lostId, body)).integration.enabled).toBe(true);
   expect([...(alex.d.core.roster.integrations?.get(lostId) ?? [])]).toEqual([loser.d.nodeId]);
   await loser.client().configureIntegration(lostId, { enabled: false });
-  await waitFor(() => !alex.d.core.roster.integrations?.size, { what: "all slots released" });
+  await waitFor(() => !alex.d.core.roster.integrations?.size && !kira.d.core.roster.integrations?.size && !kira2.d.core.roster.integrations?.size, { what: "all slots released" });
 });
 
 test("authority offline: enabling is queued (202, not enabled yet); it turns on once the authority accepts", async () => {
@@ -91,6 +91,7 @@ test("authority offline: enabling is queued (202, not enabled yet); it turns on 
   const view = await waitFor(async () => { const v = (await kira.client().integrations()).integrations.find((i) => i.id === "wispr"); return v?.enabled ? v : null; }, { what: "enabled after the authority returned", timeoutMs: 20_000 });
   expect(view.settings.pending_enable).toBeUndefined();
   expect([...(alex.d.core.roster.integrations?.get("wispr") ?? [])]).toEqual([kira.d.nodeId]);
+  await waitFor(() => kira2.d.core.roster.integrations?.get("wispr")?.has(kira.d.nodeId), { what: "kira2 synced wispr slot", timeoutMs: 20_000 });
   // And while it holds the slot, the other machine is refused a different connector.
   const err = await caught(kira2.client().configureIntegration("linear", { key: LIN, channel: "linear" }));
   expect([err.status, err.code]).toEqual([402, "plan_limit"]);

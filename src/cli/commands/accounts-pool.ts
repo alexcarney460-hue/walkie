@@ -85,7 +85,7 @@ export function renderSplit(r: SplitResult, provider: string, now: number, tz?: 
 
 export async function splitCommand(ctx: Ctx): Promise<number> {
   const provider = str(ctx.args, "provider") ?? ctx.args.pos[1] ?? "claude";
-  if (!["claude", "codex", "kimi", "grok", "google"].includes(provider)) throw new UsageError("--provider must be claude, codex, kimi, grok or google");
+  if (!["claude", "codex", "kimi", "grok", "google", "kaggle", "modal"].includes(provider)) throw new UsageError("--provider must be claude, codex, kimi, grok, google, kaggle or modal");
   const caps = parseCaps(str(ctx.args, "caps"));
   const client = ctx.client();
   const [res, peers, seats] = await Promise.all([client.accounts(), client.peers(), client.seats().catch(() => null)]);

@@ -9,8 +9,14 @@ import { usageUntil } from "../protocol/accounts-format.ts";
 
 /** A remembered time is dropped this long after it passed (or after it was reported, when it had none). */
 export const CLOCK_KEEP_MS = 8 * 86_400_000;
-/** No real window resets further ahead than this from its report (weekly windows are 7 days). */
+/** No real weekly window resets further ahead than this; monthly windows expand up to 35 days via window_s. */
 export const CLOCK_MAX_AHEAD_MS = 8 * 86_400_000;
+const CLOCK_MAX_MONTHLY_AHEAD_MS = 35 * 86_400_000;
+
+function maxAheadForWindow(windowS: number | null | undefined): number {
+  if (typeof windowS !== "number" || !Number.isFinite(windowS) || windowS <= 7 * 86_400) return CLOCK_MAX_AHEAD_MS;
+  return Math.max(CLOCK_MAX_AHEAD_MS, Math.min(CLOCK_MAX_MONTHLY_AHEAD_MS, windowS * 1000 + 2 * 86_400_000));
+}
 /**
  * The reset the switcher writes into a mark when the provider named none (wrapper.ts UNKNOWN_RESET_MS). A mark from
  * before the `guessed` flag with exactly this gap is treated as guessed: a guess is never shown as a reset time.
@@ -113,7 +119,8 @@ export function shiftClock(clock: readonly ResetClock[], skewMs: number, now: nu
     const observed = c.observed_at - skewMs;
     if (observed > now + futureSkewMs) return [];
     const at = Math.max(0, Math.min(now, observed));
-    const resets = c.resets_at === null ? null : Math.min(Math.max(0, observed) + CLOCK_MAX_AHEAD_MS, Math.max(0, c.resets_at - skewMs));
+    const ahead = maxAheadForWindow(c.window_s);
+    const resets = c.resets_at === null ? null : Math.min(Math.max(0, observed) + ahead, Math.max(0, c.resets_at - skewMs));
     return [{ ...c, observed_at: at, resets_at: resets }];
   });
 }

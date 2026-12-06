@@ -1,5 +1,5 @@
 // Display rules for accounts shared by the CLI and the dashboard. No zod here: the dashboard bundle imports it.
-import type { AccountCompute, AccountProvider, AccountUsage, AccountView, AccountWindow, ResetClock, ResetFailure, ResetResult, UsageReason } from "./accounts.ts";
+import type { AccountCompute, AccountProvider, AccountUsage, AccountView, AccountWindow, CloudUsage, ResetClock, ResetFailure, ResetResult, UsageReason } from "./accounts.ts";
 import { computeSummaryLine } from "./google-compute.ts";
 
 /** A reading older than this is shown as stale; older than UNKNOWN_MS it is no longer shown as a level. */
@@ -17,9 +17,9 @@ export const RED_LEFT = 10;
 export type MeterLevel = "green" | "amber" | "red";
 export type DisplayState = "ok" | "stale" | "unknown" | "exhausted" | "relogin";
 
-export const PROVIDER_NAME: Record<AccountProvider, string> = { claude: "Claude", codex: "Codex", kimi: "Kimi", grok: "Grok", google: "Google" };
+export const PROVIDER_NAME: Record<AccountProvider, string> = { claude: "Claude", codex: "Codex", kimi: "Kimi", grok: "Grok", google: "Google", kaggle: "Kaggle", modal: "Modal" };
 /** Neutral monograms (no provider logos). */
-export const PROVIDER_MONOGRAM: Record<AccountProvider, string> = { claude: "Cl", codex: "Cx", kimi: "Ki", grok: "Gk", google: "Go" };
+export const PROVIDER_MONOGRAM: Record<AccountProvider, string> = { claude: "Cl", codex: "Cx", kimi: "Ki", grok: "Gk", google: "Go", kaggle: "Kg", modal: "Md" };
 
 /** What is left of a window, 0–100, rounded to a whole percent. */
 export function leftPct(w: Pick<AccountWindow, "used_pct">): number {
@@ -75,13 +75,14 @@ export function displayState(u: AccountUsage | null, now: number): DisplayState 
   return u.windows.some((w) => leftPct(w) <= 0 && (w.resets_at === null || w.resets_at > now)) ? "exhausted" : "ok";
 }
 
-/** The session (5-hour), weekly and model-scoped weekly windows a tile shows, in that order. */
-export function mainWindows(u: AccountUsage | null): { session?: AccountWindow; weekly?: AccountWindow; model: AccountWindow[] } {
+/** The session (5-hour), weekly, model-scoped weekly, and other (e.g. monthly credit) windows a tile shows. */
+export function mainWindows(u: AccountUsage | null): { session?: AccountWindow; weekly?: AccountWindow; model: AccountWindow[]; other: AccountWindow[] } {
   const ws = u?.windows ?? [];
   return {
     session: ws.find((w) => w.kind === "session"),
     weekly: ws.find((w) => w.kind === "weekly"),
     model: ws.filter((w) => w.kind === "weekly_model"),
+    other: ws.filter((w) => w.kind === "other"),
   };
 }
 
@@ -89,7 +90,7 @@ export function windowLabel(w: AccountWindow): string {
   if (w.kind === "session") return w.window_s && w.window_s !== 5 * 3600 ? `${Math.round(w.window_s / 3600)}-hour` : "5-hour";
   if (w.kind === "weekly") return "Weekly";
   if (w.kind === "weekly_model") return `Weekly · ${w.scope ?? "model"}`;
-  return w.window_s ? durationShort(w.window_s * 1000) : "Window";
+  return w.scope ?? (w.window_s ? durationShort(w.window_s * 1000) : "Window");
 }
 
 /** "3d 4h", "2h 05m", "12m", "now". */
@@ -128,6 +129,8 @@ export function reloginStep(provider: AccountProvider, hostname: string): string
     kimi: "run `kimi`, then type /login",
     grok: "run `grok login`",
     google: "run `walkie accounts add google --login` (or `colab sessions`)",
+    kaggle: "run `walkie accounts add kaggle` (or refresh ~/.kaggle/access_token)",
+    modal: "run `modal token new` (or `walkie accounts add modal`)",
   };
   return `On ${hostname}: ${cmd[provider]}`;
 }
@@ -179,16 +182,18 @@ export function initials(handle: string): string {
  * One line for the CLI and tooltips: "5-hour 44% left (resets in 2h 45m) · Weekly 65% left (resets in 6d 12h)".
  * `timeZone` for tests (as renderAccounts and absTime take it); the viewer's own zone by default.
  */
-export function usageLine(a: Pick<AccountView, "usage" | "provider" | "clock" | "compute">, now: number, timeZone?: string): string {
+export function usageLine(a: Pick<AccountView, "usage" | "provider" | "clock" | "compute" | "cloud_usage">, now: number, timeZone?: string): string {
   const st = displayState(a.usage, now);
   const ws = mainWindows(a.usage);
-  const parts = [ws.session, ws.weekly, ...ws.model].filter((w): w is AccountWindow => !!w)
+  const scopedOther = ws.other.filter((w) => !!w.scope);
+  const parts = [ws.session, ws.weekly, ...ws.model, ...scopedOther].filter((w): w is AccountWindow => !!w)
     .map((w) => {
       const resetAt = windowResetAt(a.clock, w);
       const left = knownLeftPct(a.usage, w, now);
       return `${windowLabel(w)} ${left === null ? windowReason(a, w, resetAt, now) : `${left}% left`} (${windowResetWhen(a.usage, resetAt, now, timeZone)})`;
     });
   const compute = a.compute ? computeSummaryLine(a.compute) : "";
+  const cloud = a.cloud_usage ? cloudUsageLine(a.cloud_usage) : "";
   if (st === "relogin") return "needs re-login";
   const avail = clockAvailability(a.clock, a.usage, now);
   const likely = avail.kind === "available_unconfirmed" ? `${AVAILABLE_UNCONFIRMED} · ` : "";
@@ -197,21 +202,63 @@ export function usageLine(a: Pick<AccountView, "usage" | "provider" | "clock" | 
     // windows keep their own countdown in `parts`, never presented as the limit's (pre.7 RC delta).
     const full = (a.usage?.windows ?? []).filter((w) => leftPct(w) <= 0 && w.resets_at !== null && w.resets_at > now).map((w) => w.resets_at as number);
     const until = usageUntil(a.usage) ?? (full.length ? Math.max(...full) : null);
-    return `exhausted · ${until ? resetText(until, now) : "reset time not reported"}${parts.length ? ` · ${parts.join(" · ")}` : ""}`;
+    return `exhausted · ${until ? resetText(until, now) : "reset time not reported"}${parts.length ? ` · ${parts.join(" · ")}` : ""}${cloud ? ` · ${cloud}` : ""}`;
   }
   if (st === "unknown") {
     // RESET-CLOCK-1: no current reading, but the remembered reset times still count down.
     const known = clockRows(a.clock, now).map((r) => `${r.label} ${clockText(r, now, timeZone)}`);
     const last = avail.kind === "exhausted" ? `limit reached${avail.until !== null ? ` (${resetText(avail.until, now)})` : ""} · ` : likely;
     const reason = a.usage?.error_page ? checkText(a.usage, a.provider) : a.usage && now - a.usage.at > UNKNOWN_MS && !a.usage.check_reason && !["no_usage_api", "api_key_login", "token_login"].includes(a.usage.reason ?? "") ? `not read since ${absTime(a.usage.at, now, timeZone)}` : checkText(a.usage, a.provider);
-    return `${last}${a.usage && now - a.usage.at > STALE_MS && !meterlessWaiting(a.usage, now) ? "stale · " : ""}unknown · ${reason}${known.length ? ` · ${known.join(" · ")}` : ""}${compute ? ` · ${compute}` : ""}`;
+    return `${last}${a.usage && now - a.usage.at > STALE_MS && !meterlessWaiting(a.usage, now) ? "stale · " : ""}unknown · ${reason}${known.length ? ` · ${known.join(" · ")}` : ""}${compute ? ` · ${compute}` : ""}${cloud ? ` · ${cloud}` : ""}`;
   }
-  const summary = [...parts, ...(compute ? [compute] : [])].join(" · ") || "no windows reported";
+  const summary = [...parts, ...(compute ? [compute] : []), ...(cloud ? [cloud] : [])].join(" · ") || "no windows reported";
   return `${likely}${summary}${a.usage?.check_reason || a.usage?.error_page ? ` · as of ${absTime(a.usage.at, now, timeZone)} · ${checkText(a.usage, a.provider)}` : st === "stale" ? " (stale)" : ""}`;
 }
 
 export function computeLine(c: AccountCompute | null | undefined): string {
   return computeSummaryLine(c);
+}
+
+function fmtHours(h: number): string {
+  if (h <= 0) return "0";
+  const rounded = Math.round(h * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function fmtUsdCompact(v: number): string {
+  return Number.isInteger(v) ? `$${v}` : `$${v.toFixed(2)}`;
+}
+
+/** Single-line summary of CloudUsage (Kaggle weekly GPU/TPU hours, Modal billing spend/credits & active jobs). */
+export function cloudUsageLine(c: CloudUsage | null | undefined): string {
+  if (!c) return "";
+  const parts: string[] = [];
+  if (c.gpu_used_h !== undefined && c.gpu_limit_h !== undefined) {
+    parts.push(`GPU ${fmtHours(c.gpu_used_h)}/${fmtHours(c.gpu_limit_h)}h`);
+  }
+  if (c.tpu_used_h !== undefined && c.tpu_limit_h !== undefined) {
+    parts.push(`TPU ${fmtHours(c.tpu_used_h)}/${fmtHours(c.tpu_limit_h)}h`);
+  }
+  if (c.metered_usd !== undefined) {
+    parts.push(`$${c.metered_usd.toFixed(2)} metered`);
+  }
+  if (c.credits_used_usd !== undefined) {
+    if (c.credit_limit_usd !== undefined && c.credit_limit_usd > 0) {
+      parts.push(`$${c.credits_used_usd.toFixed(2)}/${fmtUsdCompact(c.credit_limit_usd)} credits`);
+    } else {
+      parts.push(`$${c.credits_used_usd.toFixed(2)} credits`);
+    }
+  }
+  if (c.billed_usd !== undefined) {
+    parts.push(`$${c.billed_usd.toFixed(2)} billed`);
+  }
+  const accs = c.accelerators?.length ? ` (${c.accelerators.join(", ")})` : "";
+  if (c.active_jobs > 0) {
+    parts.push(`${c.active_jobs} active${accs}`);
+  } else if (c.accelerators?.length) {
+    parts.push(`GPUs: ${c.accelerators.join(", ")}`);
+  }
+  return parts.join(" · ");
 }
 
 // ---- reset clock (RESET-CLOCK-1) ---------------------------------------------------
@@ -322,7 +369,9 @@ export function clockAvailability(clock: readonly ResetClock[] | undefined, usag
  * machine that holds the login (Codex app-server); "web" = only on the provider's own page (Claude: claude.ai
  * Settings > Usage > "Reset for free"); "none" = the provider has no resets (Kimi, Grok).
  */
-export const RESET_REDEEM: Record<AccountProvider, "walkie" | "web" | "none"> = { codex: "walkie", claude: "web", kimi: "none", grok: "none", google: "none" };
+export const RESET_REDEEM: Record<AccountProvider, "walkie" | "web" | "none"> = {
+  codex: "walkie", claude: "web", kimi: "none", grok: "none", google: "none", kaggle: "none", modal: "none",
+};
 
 /** The provider's own usage page, when it has one Sqwakie can link to. */
 export const USAGE_PAGE: Record<AccountProvider, string | null> = {
@@ -331,6 +380,8 @@ export const USAGE_PAGE: Record<AccountProvider, string | null> = {
   kimi: "https://www.kimi.com/code",
   grok: null,
   google: "https://colab.research.google.com/signup",
+  kaggle: "https://www.kaggle.com/settings",
+  modal: "https://modal.com/settings/billing",
 };
 
 export type ResetsDisplay =

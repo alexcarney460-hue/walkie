@@ -499,6 +499,7 @@ describe("#8 unfurl retries", () => {
     expect(retries(ext)).toBeNull();
     expect(alex.d.integrations.state.seen("wispr", ext)).toBe(true);
     expect(await wisprReply(ev.id)).toBeUndefined();
+    await alex.d.core.log.flush?.();
     expect(readFileSync(alex.d.paths.log, "utf8")).toContain("wispr_unfurl_gave_up");
   });
 

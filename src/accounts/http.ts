@@ -1,7 +1,7 @@
-// The only network path of the usage poller. A fixed allow-list of exact URLs (the usage endpoints and Kimi's /me):
-// anything else, a token or refresh endpoint in particular, is refused before a request is made. GET only, no
-// redirects, 15 s timeout, 256 KB response cap. Errors carry FIXED codes only ("HTTP 429", "usage request failed
-// (TimeoutError)"): never a response body or an exception's text, which could echo a token (ACCOUNTS-FIX-1, Codex 2).
+// The only network path of the usage poller. A fixed allow-list of exact URLs (GET-only usage endpoints and
+// read-only POST RPCs for Kaggle): anything else, a token or refresh endpoint in particular, is refused before a
+// request is made. No redirects, 15 s timeout, 256 KB response cap. Errors carry FIXED codes only ("HTTP 429",
+// "usage request failed (TimeoutError)"): never a response body or an exception's text, which could echo a token.
 import { scrubMessage } from "../integrations/scrub.ts";
 import { VERSION } from "../daemon/version.ts";
 import { namedAccountRefusal } from "./refusal.ts";
@@ -16,7 +16,26 @@ export const USAGE_URLS = {
   googleUserInfo: "https://www.googleapis.com/oauth2/v2/userinfo",
   googleColabCcu: "https://colab.research.google.com/tun/m/ccu-info?authuser=0",
   googleColabAssignments: "https://colab.research.google.com/tun/m/assignments?authuser=0",
+  kaggleIntrospect: "https://api.kaggle.com/v1/security.OAuthService/IntrospectToken",
+  kaggleQuota: "https://api.kaggle.com/v1/kernels.KernelsApiService/GetAcceleratorQuotaStatistics",
+  kaggleListKernels: "https://api.kaggle.com/v1/kernels.KernelsApiService/ListKernels",
+  kaggleKernelStatus: "https://api.kaggle.com/v1/kernels.KernelsApiService/GetKernelSessionStatus",
 } as const;
+const ALLOWED_GET: ReadonlySet<string> = new Set([
+  USAGE_URLS.claude,
+  USAGE_URLS.codex,
+  USAGE_URLS.kimi,
+  USAGE_URLS.kimiMe,
+  USAGE_URLS.googleUserInfo,
+  USAGE_URLS.googleColabCcu,
+  USAGE_URLS.googleColabAssignments,
+]);
+const ALLOWED_POST: ReadonlySet<string> = new Set([
+  USAGE_URLS.kaggleIntrospect,
+  USAGE_URLS.kaggleQuota,
+  USAGE_URLS.kaggleListKernels,
+  USAGE_URLS.kaggleKernelStatus,
+]);
 const ALLOWED: ReadonlySet<string> = new Set(Object.values(USAGE_URLS));
 
 export const USAGE_TIMEOUT_MS = 15_000;
@@ -76,13 +95,42 @@ async function readCapped(res: Response, max: number): Promise<string> {
 
 /** GET one allow-listed URL and parse JSON. Errors are fixed codes; `secret` is scrubbed from them as a last guard. */
 export async function getUsageJson(fetchFn: FetchLike, url: string, headers: Record<string, string>, secret: string, timeoutMs = USAGE_TIMEOUT_MS): Promise<unknown> {
-  if (!isAllowedUsageUrl(url)) throw new UsageHttpError(0, "refused: not a usage endpoint");
+  return requestUsageJson(fetchFn, "GET", url, headers, undefined, secret, timeoutMs);
+}
+
+/** POST JSON to one allow-listed read-only usage/introspection URL (e.g. Kaggle API). Same allow-list and safety caps as GET. */
+export async function postUsageJson(
+  fetchFn: FetchLike,
+  url: string,
+  headers: Record<string, string>,
+  body: Record<string, unknown>,
+  secret: string,
+  timeoutMs = USAGE_TIMEOUT_MS,
+): Promise<unknown> {
+  return requestUsageJson(fetchFn, "POST", url, headers, body, secret, timeoutMs);
+}
+
+async function requestUsageJson(
+  fetchFn: FetchLike,
+  method: "GET" | "POST",
+  url: string,
+  headers: Record<string, string>,
+  body: Record<string, unknown> | undefined,
+  secret: string,
+  timeoutMs = USAGE_TIMEOUT_MS,
+): Promise<unknown> {
+  const allowed = method === "POST" ? ALLOWED_POST.has(url) : ALLOWED_GET.has(url);
+  if (!allowed) throw new UsageHttpError(0, "refused: not a usage endpoint");
   const fail = (status: number, code: string, retry: number | null = null) => new UsageHttpError(status, scrubMessage(code, [secret], 120), retry);
   let res: Response;
   try {
+    const reqHeaders: Record<string, string> = method === "POST"
+      ? { Accept: "*/*", "Content-Type": "application/json", "User-Agent": USER_AGENT, ...headers }
+      : { Accept: "application/json", "User-Agent": USER_AGENT, ...headers };
     res = await fetchFn(url, {
-      method: "GET", redirect: "error", signal: AbortSignal.timeout(timeoutMs),
-      headers: { Accept: "application/json", "User-Agent": USER_AGENT, ...headers },
+      method, redirect: "error", signal: AbortSignal.timeout(timeoutMs),
+      headers: reqHeaders,
+      ...(method === "POST" ? { body: JSON.stringify(body ?? {}) } : {}),
     });
   } catch (err) {
     throw fail(0, `usage request failed (${errorName(err)})`);

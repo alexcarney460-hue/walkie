@@ -25,6 +25,7 @@ function inTableOrder(a: AgentRow, b: AgentRow): number {
 export class AgentTable {
   private rows: Map<string, AgentRow> | null = null;
   private sorted: readonly AgentRow[] | null = null;
+  private eventIds: Set<string> | null = null;
 
   /** `load` reads the whole table from SQLite (ordered by handle, node, agent). */
   constructor(private readonly load: () => AgentRow[]) {}
@@ -39,24 +40,51 @@ export class AgentTable {
     return this.sorted;
   }
 
+  /** One agent's latest row from memory (O(1) after the first load). */
+  get(node: string, agent: string): AgentRow | null {
+    return this.ensure().get(keyOf(node, agent)) ?? null;
+  }
+
+  /** Whether `eventId` is currently the latest status event of any agent (O(1) after the first load). */
+  hasEventId(eventId: string): boolean {
+    this.ensure();
+    return this.eventIds!.has(eventId);
+  }
+
   put(row: AgentRow): void {
     if (!this.rows) return;
-    this.rows.set(keyOf(row.node, row.agent), row);
+    const key = keyOf(row.node, row.agent);
+    const prev = this.rows.get(key);
+    if (prev && prev.event_id !== row.event_id) this.eventIds?.delete(prev.event_id);
+    this.rows.set(key, row);
+    this.eventIds?.add(row.event_id);
     this.sorted = null;
   }
 
   remove(node: string, agent: string): void {
-    if (this.rows?.delete(keyOf(node, agent))) this.sorted = null;
+    if (!this.rows) return;
+    const key = keyOf(node, agent);
+    const prev = this.rows.get(key);
+    if (prev) {
+      this.rows.delete(key);
+      this.eventIds?.delete(prev.event_id);
+      this.sorted = null;
+    }
   }
 
   /** Forgets what is in memory: the next read loads the table again (a rolled-back transaction, a write made behind the store's back). */
   reset(): void {
     this.rows = null;
     this.sorted = null;
+    this.eventIds = null;
   }
 
   private ensure(): Map<string, AgentRow> {
-    this.rows ??= new Map(this.load().map((r) => [keyOf(r.node, r.agent), r]));
+    if (!this.rows) {
+      const loaded = this.load();
+      this.rows = new Map(loaded.map((r) => [keyOf(r.node, r.agent), r]));
+      this.eventIds = new Set(loaded.map((r) => r.event_id));
+    }
     return this.rows;
   }
 }

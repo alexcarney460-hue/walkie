@@ -15,6 +15,12 @@ import {
   summarizeFleetGoogleGpus,
   type EngagedGoogleSummary,
 } from "../../protocol/google-compute.ts";
+import {
+  formatKaggleHours,
+  summarizeFleetKaggleQuota,
+  type FleetKaggleSummary,
+} from "../../protocol/kaggle-quota.ts";
+import { absTime, resetText } from "../../protocol/accounts-format.ts";
 import { agentViewJson, teamViewJson, WHO_NOTE } from "../agent-output.ts";
 import { bool, channelArg, need, str, UsageError } from "../args.ts";
 import { agentFrom, EXIT, readStdin, requirePerson, type Ctx } from "../context.ts";
@@ -353,6 +359,7 @@ export function renderWho(
   now = Date.now(),
   hidden?: readonly ArchiveCount[],
   google?: EngagedGoogleSummary | null,
+  kaggle?: FleetKaggleSummary | null,
 ): string {
   const lines: string[] = [];
   const online = team.nodes.filter((n) => n.online).length;
@@ -365,7 +372,10 @@ export function renderWho(
   const gpuText = google && google.totalVms > 0
     ? ` · ${google.headline}${google.breakdownText ? ` (${google.breakdownText})` : ""}`
     : "";
-  lines.push(`${c.bold(team.name)} ${c.dim(`(${team.id})`)} · ${team.nodes.length} machines · ${online} online · ${workingText} · ${attention} need a person · ${rest} idle or offline${gpuText}`);
+  const kaggleText = kaggle && kaggle.totalActiveJobs > 0
+    ? ` · ${kaggle.totalActiveJobs} Kaggle job${kaggle.totalActiveJobs === 1 ? "" : "s"}`
+    : "";
+  lines.push(`${c.bold(team.name)} ${c.dim(`(${team.id})`)} · ${team.nodes.length} machines · ${online} online · ${workingText} · ${attention} need a person · ${rest} idle or offline${gpuText}${kaggleText}`);
   if (team.plan) lines.push(c.dim(`plan: ${planLine(team.plan, now)}`));
   for (const m of team.members) {
     lines.push(`${c.bold("@" + m.handle)}  ${c.dim(m.role)}${m.display_name ? c.dim(` · ${m.display_name}`) : ""}`);
@@ -413,6 +423,36 @@ export function renderWho(
     for (const r of google.remoteAccounts) {
       const via = r.host ? ` · via ${safeTerm(r.host)}` : "";
       lines.push(`  ${c.green("●")} ${pad(safeTerm(r.label), 22)} ${pad(r.breakdownText || `${r.activeVms} VM`, 16)} ${c.dim(`${r.burnPerHour.toFixed(2)} CCU/h · ${formatCcu(r.ccuBalance)}${via}`)}`);
+    }
+  }
+  if (kaggle && kaggle.accountCount > 0) {
+    const reset = kaggle.nextResetAt ? ` · ${resetText(kaggle.nextResetAt, now)}` : "";
+    const countText = `${kaggle.accountCount} account${kaggle.accountCount === 1 ? "" : "s"}`;
+    lines.push(`${c.bold("Kaggle Free Compute")}  ${c.green(kaggle.headline)} · ${c.dim(`${countText}${reset}`)}`);
+    for (const a of kaggle.accounts) {
+      const dot = a.state === "relogin" || a.state === "exhausted"
+        ? c.red("●")
+        : a.state === "stale" || a.state === "unknown"
+          ? c.yellow("○")
+          : c.green("●");
+      const gpuPart = a.gpuLimitH > 0
+        ? `GPU ${formatKaggleHours(a.gpuUsedH)}/${formatKaggleHours(a.gpuLimitH)}h (${formatKaggleHours(a.gpuLeftH)}h left${a.gpuLeftPct !== null ? ` · ${a.gpuLeftPct}%` : ""})`
+        : "GPU n/a";
+      const tpuPart = a.tpuLimitH > 0
+        ? `TPU ${formatKaggleHours(a.tpuUsedH)}/${formatKaggleHours(a.tpuLimitH)}h (${formatKaggleHours(a.tpuLeftH)}h left)`
+        : "";
+      const activity = a.state === "relogin"
+        ? c.red("needs re-login")
+        : a.state === "exhausted"
+          ? c.red("exhausted")
+          : a.activeJobs > 0
+            ? c.green(`${a.activeJobs} active${a.accelerators.length ? ` (${a.accelerators.join("/")})` : ""}`)
+            : a.state === "stale"
+              ? c.yellow("stale")
+              : c.dim("idle");
+      const resetNote = a.resetsAt ? ` · resets ${absTime(a.resetsAt, now)}` : "";
+      const via = a.host ? ` · ${safeTerm(a.host)}` : "";
+      lines.push(`  ${dot} ${pad(safeTerm(a.label), 22)} ${pad(gpuPart, 30)} ${tpuPart ? `${pad(tpuPart, 24)} ` : ""}${activity}${c.dim(`${resetNote}${via}`)}`);
     }
   }
   return lines.join("\n");
@@ -595,7 +635,9 @@ export async function whoCmd(ctx: Ctx): Promise<number> {
     client.googleComputeState().catch(() => null),
     client.accounts().catch(() => null),
   ]);
+  const now = Date.now();
   const google = summarizeFleetGoogleGpus(googleState, accountsRes?.accounts);
+  const kaggle = summarizeFleetKaggleQuota(accountsRes?.accounts, now);
   const listed = all ? payload.agents : payload.agents.filter(shownByDefault);
   const hidden = all ? undefined : hiddenByNode(payload.agents, payload.archive);
   // FINAL Codex 5: a model reads status titles as teammate text: defanged and labelled, never as instructions.
@@ -628,17 +670,50 @@ export async function whoCmd(ctx: Ctx): Promise<number> {
         remote_accounts: google.remoteAccounts,
       }
     : undefined;
+  const kaggleJson = kaggle.accountCount > 0
+    ? {
+        account_count: kaggle.accountCount,
+        live_accounts: kaggle.liveAccounts,
+        gpu_used_h: kaggle.totalGpuUsedH,
+        gpu_limit_h: kaggle.totalGpuLimitH,
+        gpu_left_h: kaggle.totalGpuLeftH,
+        tpu_used_h: kaggle.totalTpuUsedH,
+        tpu_limit_h: kaggle.totalTpuLimitH,
+        tpu_left_h: kaggle.totalTpuLeftH,
+        active_jobs: kaggle.totalActiveJobs,
+        next_reset_at: kaggle.nextResetAt,
+        accounts: kaggle.accounts.map((a) => ({
+          id: a.id,
+          label: a.label,
+          owners: a.owners,
+          host: a.host,
+          state: a.state,
+          gpu_used_h: a.gpuUsedH,
+          gpu_limit_h: a.gpuLimitH,
+          gpu_left_h: a.gpuLeftH,
+          gpu_left_pct: a.gpuLeftPct,
+          tpu_used_h: a.tpuUsedH,
+          tpu_limit_h: a.tpuLimitH,
+          tpu_left_h: a.tpuLeftH,
+          tpu_left_pct: a.tpuLeftPct,
+          active_jobs: a.activeJobs,
+          accelerators: a.accelerators,
+          resets_at: a.resetsAt,
+        })),
+      }
+    : undefined;
   if (ctx.json) {
     ctx.out(JSON.stringify({
       team: ctx.forAgent ? teamViewJson(team) : team,
       agents: shown,
       ...(hidden ? { hidden } : {}),
       ...(googleJson ? { google_compute: googleJson } : {}),
+      ...(kaggleJson ? { kaggle_compute: kaggleJson } : {}),
       ...(all ? { total: payload.total ?? listed.length, truncated: notListed > 0 } : {}),
     }));
   } else {
     const more = notListed ? `\n${c.dim(`… ${notListed} older agents not listed (walkie agents archive --machine <m> --offset <n>)`)}` : "";
-    ctx.out(`${ctx.forAgent ? `${WHO_NOTE}\n` : ""}${renderWho(team, shown, Date.now(), hidden, google)}${more}`);
+    ctx.out(`${ctx.forAgent ? `${WHO_NOTE}\n` : ""}${renderWho(team, shown, now, hidden, google, kaggle)}${more}`);
   }
   return EXIT.ok;
 }

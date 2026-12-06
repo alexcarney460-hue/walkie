@@ -323,6 +323,8 @@ export class ClaudeChild<S = ClaudeSignal> {
     if (await this.groupGone(REAP_GRACE_MS)) return;
     this.signalGroup("SIGKILL");
     await this.groupGone(REAP_KILL_WAIT_MS); // SIGKILL can't be ignored; this only waits for the exits to land
+    // On macOS, XNU unlinks a SIGKILLed descendant from its process group a few ms before launchd reaps its PID.
+    if (process.platform === "darwin") await Bun.sleep(50);
   }
 
   /** Polls until no process of the group is left (true) or `ms` pass (false). A Linux zombie still answers signal 0. */

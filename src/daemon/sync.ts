@@ -53,6 +53,8 @@ export interface PeerState {
   accounts?: AccountsSnapshot;
   /** The peer's additive Google accounts + bundled compute summary from its last `vv` answer. */
   googleAccounts?: AccountsSnapshot;
+  /** The peer's additive cloud GPU/compute accounts (Kaggle, Modal) from its last `vv` answer. */
+  cloudAccounts?: AccountsSnapshot;
   /** The peer's split-run sharing state from its last `vv` answer (WALKIE-POOL-2); absent from older daemons. */
   pool?: PoolShare;
 }
@@ -579,9 +581,11 @@ export class SyncManager {
       }
       s.pool = peerVv.pool;
       if (JSON.stringify(s.accounts ?? null) !== JSON.stringify(peerVv.accounts ?? null)
-        || JSON.stringify(s.googleAccounts ?? null) !== JSON.stringify(peerVv.google_accounts ?? null)) {
+        || JSON.stringify(s.googleAccounts ?? null) !== JSON.stringify(peerVv.google_accounts ?? null)
+        || JSON.stringify(s.cloudAccounts ?? null) !== JSON.stringify(peerVv.cloud_accounts ?? null)) {
         s.accounts = peerVv.accounts;
         s.googleAccounts = peerVv.google_accounts;
+        s.cloudAccounts = peerVv.cloud_accounts;
         this.core.hub.accountsChanged();
       }
       this.reported.set(n.node_id, { at: this.now(), stall: this.stallTotal(), online: new Set(peerVv.online ?? []) });
@@ -658,11 +662,13 @@ export class SyncManager {
    * every reachable peer is tried before a stub waits everywhere, and unfillable stubs can't starve the rest.
    */
   async fillStubs(addr: PeerAddr, peer = addrLabel(addr)): Promise<void> {
-    for (let page = 0; page < FILL_PAGES && !this.stopped; page++) {
+    const peerKnown = this.core.roster.nodes.has(peer);
+    for (let page = 0; page < FILL_PAGES; page++) {
       const ids = this.core.fillableStubIds(MAX_IDS_PER_FETCH, peer);
       if (!ids.length) return;
       this.core.store.markStubsTried(ids, peer, Date.now());
       const { events } = await this.client.pullIds(addr, ids);
+      if (peerKnown) this.seen(peer);
       for (const e of events) {
         if (typeof e === "object" && e !== null && (e as { redacted?: unknown }).redacted === true) continue;
         this.core.ingest(e, "remote", peer);
@@ -695,6 +701,7 @@ export class SyncManager {
   /** Pulls one origin up to `target`, halving the page size when a response is too large (R6). */
   async catchUp(addr: PeerAddr, origin: string, target: number, peer = addrLabel(addr)): Promise<void> {
     let limit = PULL_PAGE;
+    const peerKnown = this.core.roster.nodes.has(peer);
     for (let page = 0; page < 10_000; page++) {
       const from = this.resumeFrom(origin, this.core.store.vvOf(origin));
       if (from >= target) break;
@@ -706,9 +713,12 @@ export class SyncManager {
         limit = Math.max(1, Math.floor(limit / 2));
         continue;
       }
+      // Refresh liveness on every answered page so a long catch-up never falsely flips an active peer offline.
+      if (peerKnown) this.seen(peer);
       if (!Array.isArray(events) || events.length === 0) break;
       let expected = from + 1;
       let kept = true;
+      let sliceStart = performance.now();
       for (const e of events) {
         const seq = (e as { seq?: unknown }).seq;
         if (seq !== expected) {
@@ -718,6 +728,11 @@ export class SyncManager {
         expected++;
         this.core.ingest(e, "remote", peer);
         if (kept) kept = this.notePulled(origin, seq); // a row not kept (pending_full) is where the next round resumes
+        // Yield periodically during large catch-up pages so the local API and peer heartbeats never stall.
+        if (performance.now() - sliceStart >= 25) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          sliceStart = performance.now();
+        }
       }
       if (this.resumeFrom(origin, this.core.store.vvOf(origin)) <= from) break; // nothing kept; retry next round
     }

@@ -47,6 +47,8 @@ export interface PoolOptions {
   serveIdleMs?: number;
   /** Tests: the fetch that reaches Hugging Face for the model list (default: the real one). */
   hfFetch?: typeof fetch;
+  /** Tests: clock for Hugging Face model recency filtering (default: Date.now). */
+  hfNow?: () => number;
 }
 
 /** Machine stats this fresh are used as is; otherwise memory is read now. */
@@ -119,7 +121,12 @@ export class PoolService {
   private inst: InstallView | null = null;
   private preparedMemo: string[] | null = null;
   constructor(private readonly d: PoolServiceDeps, private readonly opts: PoolOptions = {}) {
-    this.models = new ModelSource({ home: d.home, log: (event, fields) => d.log.info(event, fields), ...(opts.hfFetch ? { fetch: opts.hfFetch } : {}) });
+    this.models = new ModelSource({
+      home: d.home,
+      log: (event, fields) => d.log.info(event, fields),
+      ...(opts.hfFetch ? { fetch: opts.hfFetch } : {}),
+      ...(opts.hfNow ? { now: opts.hfNow } : {}),
+    });
     const max = d.config.pool_share_max_gb;
     this.shareCfg = { on: d.config.pool_share, maxBytes: typeof max === "number" ? Math.round(max * GiB) : null };
     this.children = new ChildRegistry(join(d.home, "pool", "children.json"));

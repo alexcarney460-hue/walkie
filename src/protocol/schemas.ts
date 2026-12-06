@@ -339,6 +339,8 @@ export const PeerVvRes = z.object({
   accounts: AccountsSnapshot.optional().catch(undefined),
   /** Additive Google accounts + bundled compute summary (kept off `accounts` so pre-Google peers keep parsing `accounts`). */
   google_accounts: AccountsSnapshot.optional().catch(undefined),
+  /** Additive cloud GPU/compute accounts (Kaggle, Modal; kept off `accounts` and `google_accounts` for wire compatibility). */
+  cloud_accounts: AccountsSnapshot.optional().catch(undefined),
   /** v0.2 mixed teams (additive): node ids the peer reached itself within its liveness window. */
   online: z.array(NodeId).max(1024).optional(),
   /** WALKIE-POOL-2 (additive): the peer's split-run sharing state; malformed is dropped. */
@@ -384,7 +386,7 @@ export interface PeerOwnerAddr {
   pubkey?: string; transports?: string[]; relay?: string;
 }
 export interface PeerHello { team: string; name: string; node_id: string; hostname: string; authority: PeerOwnerAddr | null }
-export interface PeerVv { proof?: string; capabilities?: PeerCapabilities; node: string; vv: Record<string, number>; ts: number; stats?: MachineStats; accounts?: AccountsSnapshot; google_accounts?: AccountsSnapshot; online?: string[]; pool?: PoolShare }
+export interface PeerVv { proof?: string; capabilities?: PeerCapabilities; node: string; vv: Record<string, number>; ts: number; stats?: MachineStats; accounts?: AccountsSnapshot; google_accounts?: AccountsSnapshot; cloud_accounts?: AccountsSnapshot; online?: string[]; pool?: PoolShare }
 export interface PeerJoinRes {
   admitted: boolean; team?: string; node_id?: string;
   reason?: "not_member" | "not_authority" | "pending_approval"; authority?: PeerOwnerAddr;

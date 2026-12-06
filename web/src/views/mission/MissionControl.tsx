@@ -29,6 +29,7 @@ import { isCloudAgent } from "../../../../src/protocol/guest-cloud.ts";
 import { FleetCapacityBadge, useSeatSnapshot } from "../../components/FleetCapacity.tsx";
 import { useGoogleCompute } from "../../api/google-compute.ts";
 import { GoogleGpusSection } from "../../components/GoogleGpusSection.tsx";
+import { KaggleQuotaSection } from "../../components/KaggleQuotaPanel.tsx";
 import { summarizeFleetGoogleGpus, type EngagedGoogleSummary } from "../../../../src/protocol/google-compute.ts";
 
 /** Mission Control shows working agents and those needing a person; the strip narrows it to one of those. */
@@ -410,6 +411,9 @@ function LiveView({ shown, cloud, hidden, home = false }: { shown: AgentView[]; 
           <GoogleGpusSection summary={google} now={now} refreshing={googleRefreshing} onRefresh={refreshGoogle} />
         </ErrorBoundary>
       )}
+      <ErrorBoundary scope="item" name="Kaggle Free Compute" resetKeys={[accounts, now]}>
+        <KaggleQuotaSection accounts={accounts} now={now} />
+      </ErrorBoundary>
 
       {members.length > 1 && (
         <div className="filters" role="toolbar" aria-label="Filter agents">

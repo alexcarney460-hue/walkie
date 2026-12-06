@@ -7,6 +7,16 @@ release notes. A pre-release tag (`vX.Y.Z-pre.N`, like this one) is published as
 
 ## Unreleased
 
+## v0.2.0-pre.27
+
+- Daemon reliability & event-loop stall elimination: cache remote `seats` host availability by `seatsGen`, add partial index `events_talkie_rec` + generation/expiry-aware caching for `GET /v1/talkie/recs`, materialize `channel_stats` via SQLite triggers for O(1) `GET /v1/team` & `GET /v1/channels`, eliminate double JSON parse/serialize and per-row SQLite/compliance overhead in `GET /peer/v1/events`, refresh peer liveness per page and yield periodically during `catchUp`, raise Tailscale CLI probe timeout to 10s, persist Direct transport on cold join, auto-detect headless macOS `user/<uid>` launchd sessions (`LimitLoadToSessionType=Background` with `ProcessType=Standard`), and add bounded superseded `agent.status` stub compaction plus `walkie daemon compact [--vacuum]`.
+- Per-account Kaggle free usage tracking: detect active interactive/draft GPU and TPU sessions via `timeReserved`, summarize per-account weekly free GPU/TPU hours used/left, active jobs, and reset countdowns across the fleet in `walkie who` / `walkie who --json`, `AccountMini`, Mission Control (`KaggleQuotaSection`), and the Accounts page (`KaggleQuotaPanel`).
+
+## v0.2.0-pre.26
+
+- Kaggle & Modal account and GPU usage tracking: automatically discover local Kaggle (`~/.kaggle/access_token`, `~/.kaggle/kaggle.json`) and Modal (`~/.modal.toml`, `~/keys/modal-token.env`) logins, and store additional accounts in private `0700`/`0600` local vault homes via `walkie accounts add kaggle` and `walkie accounts add modal` (with optional `--email`, `--plan`, `--credit-limit`, `--token-file`, and `--modal-profile` flags; raw tokens never leave the machine).
+- Live cloud GPU telemetry & backward-compatible peer replication: poll Kaggle weekly GPU/TPU hours, reset countdowns, and active kernel sessions over pure HTTPS (`api.kaggle.com/v1`), poll Modal billing spend/credits, active containers, and GPU resources via isolated `modal` CLI invocations (strict env allow-list), replicate strictly numeric/enum `CloudUsage` summaries on an additive `PeerVv.cloud_accounts` field without breaking pre-cloud peers, and render them across `walkie accounts`, `--json`/`--for-agent`, and the web dashboard.
+
 ## v0.2.0-pre.25
 
 - Google Antigravity (`agy`) vault & network leasing: add `walkie accounts add google --agy` (alias `add agy`) to store Antigravity OAuth credentials strictly on the vault holder (`0700`/`0600`), auto-renew via isolated `agy models` before expiry and on demand, and lend short-lived access-only tokens (with `refresh_token` and email stripped) over X25519 peer leases across your fleet and company pool.

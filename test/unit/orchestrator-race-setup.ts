@@ -30,7 +30,7 @@ export async function rig(opts: { runtimeBody?: string; personClaude?: (root: st
   const adminCalls: string[] = [];
   const destroyDelay = { ms: 0 };
   const alex = await c.add({ name: "alex", login: "alex@example.com", hostname: "alex-mbp", orchestrator: {
-    autoCheckMs: 500, restartBaseMs: 50, restartMaxMs: 200, statusThrottleMs: 50, shellTokenMarginMs: 1_000, env,
+    autoCheckMs: 15_000, restartBaseMs: 50, restartMaxMs: 200, statusThrottleMs: 50, shellTokenMarginMs: 1_000, env,
     shellUser: { ready: () => true, existing: () => false, privateHome: () => null, socketRoot: root, runner, runtime,
       testEnv: { FAKE_CLAUDE_STATE: state, FAKE_CLAUDE_LOG: launches },
       admin: async (verb: string) => {

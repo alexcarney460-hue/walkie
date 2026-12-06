@@ -47,6 +47,7 @@ const REFUSED_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   "orchestrator start": ["permission-mode", "cwd", "access"],
   "talkie start": ["permission-mode", "cwd", "access"],
   "integrations enable": ["key-path"],
+  "accounts add": ["token-file", "oauth-config"],
 };
 
 /** Connectors that read a person's private data (meeting transcripts, dictation): never switched on remotely. */

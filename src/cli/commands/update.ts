@@ -342,8 +342,15 @@ export async function restartService(ctx: Ctx, version: string, deps: RestartDep
     try { plan = planService(defaultHome()); } catch { return true; }
   }
   if (!existsSync(plan.path)) { ctx.out(c.dim("   no service installed; restart the daemon yourself (walkie daemon stop && walkie daemon start)")); return true; }
-  const cmd = [...plan.restart];
-  const code = await Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore", stdin: "ignore", timeout: 30_000 }).exited;
+  let cmd = [...plan.restart];
+  let code = await Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore", stdin: "ignore", timeout: 30_000 }).exited;
+  // Headless macOS hosts load the daemon in `user/<uid>` rather than `gui/<uid>`.
+  if (code !== 0 && plan.platform === "launchd" && cmd[0] === "launchctl" && cmd[1] === "kickstart" && cmd[3]?.startsWith("gui/")) {
+    const fallback = [...cmd];
+    fallback[3] = cmd[3].replace(/^gui\//, "user/");
+    const fallbackCode = await Bun.spawn(fallback, { stdout: "ignore", stderr: "ignore", stdin: "ignore", timeout: 30_000 }).exited;
+    if (fallbackCode === 0) { cmd = fallback; code = 0; }
+  }
   if (code !== 0) { ctx.err(c.red(`   could not restart the service: ${cmd.join(" ")} exited ${code}`)); return false; }
   const limit = deps.timeoutMs ?? RESTART_WAIT_MS;
   ctx.out(`   ${c.green("restarted")} the background service; waiting for the daemon to answer (up to ${limit / 1000} s)…`);

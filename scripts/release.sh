@@ -87,9 +87,9 @@ bun run typecheck
 # CLAUDECODE (bun then printed only failures): every WALKIE_* variable except the test knobs (WALKIE_TEST_*,
 # WALKIE_PLAYWRIGHT_MODULE, and the suites a maintainer opts into: WALKIE_RECS_BROWSER, WALKIE_RECS_BROWSER_URL,
 # WALKIE_RECS_EVIDENCE, WALKIE_SUDO_CONTAINERS, WALKIE_FP_CORPUS) goes, and so does every variable an agent runtime sets
-# (CLAUDE*, CODEX_*, GROK_*, KIMI_*, HERMES_*, AI_AGENT, GEMINI_CLI, CURSOR_AGENT, OPENCODE). Their names are printed, never
+# (CLAUDE*, CODEX_*, GROK_*, KIMI_*, HERMES_*, ANTIGRAVITY_*, AGY_*, AI_AGENT, GEMINI_CLI, CURSOR_AGENT, OPENCODE). Their names are printed, never
 # their values.
-test_env_unset=$(env | sed -nE 's/^((WALKIE|CODEX|GROK|KIMI|HERMES)_[A-Za-z0-9_]*|CLAUDE[A-Za-z0-9_]*|AI_AGENT|GEMINI_CLI|CURSOR_AGENT|OPENCODE)=.*/\1/p' \
+test_env_unset=$(env | sed -nE 's/^((WALKIE|CODEX|GROK|KIMI|HERMES|ANTIGRAVITY|AGY)_[A-Za-z0-9_]*|CLAUDE[A-Za-z0-9_]*|AI_AGENT|GEMINI_CLI|CURSOR_AGENT|OPENCODE)=.*/\1/p' \
   | grep -v -e '^WALKIE_TEST_' -e '^WALKIE_PLAYWRIGHT_MODULE$' -e '^WALKIE_RECS_BROWSER$' -e '^WALKIE_RECS_BROWSER_URL$' \
     -e '^WALKIE_RECS_EVIDENCE$' -e '^WALKIE_SUDO_CONTAINERS$' -e '^WALKIE_FP_CORPUS$' | sort -u)
 test_env=
@@ -107,7 +107,7 @@ while [ "$i" -le "$shards" ]; do
   # cap. FORCE_COLOR=0: a colour setting in the environment would colour bun's lines (even into a file) and hide them below.
   rc=0
   # shellcheck disable=SC2086 # $test_env is a list of `-u NAME` words
-  FORCE_COLOR=0 timeout --foreground -k 30 1800 env $test_env bun test --timeout 30000 --shard="$i/$shards" > "$out" 2>&1 || rc=$?
+  FORCE_COLOR=0 timeout --foreground -k 30 1800 env $test_env bun test --timeout 30000 --shard="$i/$shards" </dev/null > "$out" 2>&1 || rc=$?
   cat "$out"
   # bun prints the shard's share before any test runs, so the first such line is bun's own; its summary comes last.
   share=$(sed -n "s#^--shard=$i/$shards: running \([0-9][0-9]*\)/\([0-9][0-9]*\) test files\{0,1\}\$#\1/\2#p" "$out" | head -n 1)

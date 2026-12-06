@@ -1301,14 +1301,17 @@ export class Core {
   serveStatusInFull(ev: Event, opts: { legacy?: boolean } = {}): boolean {
     if (ev.kind !== "agent.status") return true;
     const body = ev.body as BodyOf<"agent.status">;
+    const latest = this.store.latestAgent(ev.origin, body.agent);
+    const isLatest = !!latest && latest.event_id === ev.id;
+    // Fast path: a superseded status for a peer that accepts status stubs (`!legacy`) is ALWAYS served as a stub,
+    // so skip SQLite provenance + canonicalJson compliance checks completely (99.9%+ of historical sync rows).
+    if (!isLatest && !opts.legacy) return false;
     const own = ev.origin === this.nodeId;
     if (own && !this.compliant(body.agent, ev.id, body)) return false;
-    const latest = this.store.agent(ev.origin, body.agent);
-    if (latest && latest.event_id === ev.id) return true;
-    // Superseded. A peer that takes stubs gets the stub. One that doesn't (older) gets it in full only when that can't
-    // disclose anything: this node's own compliant status, or a status carrying no free text at all (round 6, Codex
-    // r5 #1: whatever the requester claims, another machine's superseded text is never served in full).
-    return !!opts.legacy && (own || contentFree(body));
+    if (isLatest) return true;
+    // Superseded for a legacy peer that does not accept stubs: full only when that can't disclose anything (this node's
+    // own compliant status, or a status carrying no free text at all; round 6, Codex r5 #1).
+    return own || contentFree(body);
   }
 
   private compliant(agent: string, id: string, body: BodyOf<"agent.status">): boolean {

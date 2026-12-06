@@ -38,7 +38,7 @@ export function checkVaultDirectories(walkieHome: string, through: string, optio
   return true;
 }
 
-export type VaultHomeProvider = "kimi" | "codex" | "google";
+export type VaultHomeProvider = "kimi" | "codex" | "google" | "kaggle" | "modal";
 
 /** An account home must be a direct child of its provider root, and resolve inside that root. */
 export function checkVaultHome(walkieHome: string, provider: VaultHomeProvider, home: string, options: { missingOk?: boolean } = {}): boolean {
@@ -104,7 +104,9 @@ export function readVaultCredential(walkieHome: string, provider: VaultHomeProvi
       ? name === "auth.json"
       : provider === "google"
         ? name === "token.json" || name === "agy-token.json" || name === "meta.json"
-        : /^credentials\/kimi-code(?:-env-[0-9a-fA-F]{16})?\.json$/.test(name);
+        : provider === "kaggle" || provider === "modal"
+          ? name === "token.json" || name === "meta.json"
+          : /^credentials\/kimi-code(?:-env-[0-9a-fA-F]{16})?\.json$/.test(name);
     if (!allowedName) {
       throw new Error("invalid vault credential name");
     }

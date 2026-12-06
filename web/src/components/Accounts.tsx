@@ -6,7 +6,7 @@ import type { CSSProperties } from "react";
 import type { AccountView, AccountWindow, AgentView } from "../api/types.ts";
 import type { ResetClock } from "../../../src/protocol/accounts.ts";
 import {
-  absTime, checkText, clockAvailability, clockFor, clockRows, computeLine, displayState, fullTime, initials as handleInitials, knownLeftPct, mainWindows, meterLevel, meterlessWaiting,
+  absTime, checkText, clockAvailability, clockFor, clockRows, cloudUsageLine, computeLine, displayState, fullTime, initials as handleInitials, knownLeftPct, mainWindows, meterLevel, meterlessWaiting,
   PROVIDER_MONOGRAM, PROVIDER_NAME, reloginStep, resetText, resetWhen, STALE_MS, usageLine, usageUntil, windowLabel, windowResetAt, windowResetWhen, windowReason, type Availability,
   type DisplayState,
 } from "../../../src/protocol/accounts-format.ts";
@@ -70,10 +70,11 @@ const POLICY_TEXT = { local: "this machine only", own: "the owner's machines", s
 /** ACCOUNTS-2: the account is in a vault (sessions can switch to it) and who may use it. */
 function VaultLine({ account: a }: { account: AccountView }) {
   if (!a.vault) return null;
+  const isCloud = a.provider === "kaggle" || a.provider === "modal";
   const who = a.vault.policy === "shared" && a.vault.share_with?.length ? ` with ${a.vault.share_with.join(", ")}` : "";
   return (
     <p className="acct-vault">
-      <span className="chip acct-vault-badge">Switchable</span>
+      <span className="chip acct-vault-badge">{isCloud ? "Vaulted" : "Switchable"}</span>
       {/* COMPANY POOL: a pooled login travels as policy own + company. */}
       <span className="muted">{a.machines.some((m) => m.vault?.company) ? "company pool: every machine (leased)" : `${POLICY_TEXT[a.vault.policy]}${who}${a.machines.some((m) => m.vault?.personal) ? " · personal" : ""}`}</span>
     </p>
@@ -99,13 +100,17 @@ function LeaseList({ account: a, now }: { account: AccountView; now: number }) {
 
 export function inUse(a: AccountView): boolean {
   // A peer can send a malformed machine list; it counts as not in use instead of breaking the page.
-  return Array.isArray(a.machines) && a.machines.some((m) => Array.isArray(m?.agents) && m.agents.length > 0);
+  if (Array.isArray(a.machines) && a.machines.some((m) => Array.isArray(m?.agents) && m.agents.length > 0)) return true;
+  const activeState = a.usage?.state === "ok" || a.usage?.state === "exhausted";
+  if (activeState && (a.cloud_usage?.active_jobs ?? 0) > 0) return true;
+  if (activeState && (a.compute?.active_vms ?? 0) > 0) return true;
+  return false;
 }
 
-/** The tighter of the 5-hour and weekly windows (what runs out first). */
+/** The tighter of the 5-hour, weekly and scoped credit windows (what runs out first). */
 export function tightest(a: AccountView, now = Date.now()): AccountWindow | undefined {
   const ws = mainWindows(a.usage);
-  return [ws.session, ws.weekly, ...ws.model].filter((w): w is AccountWindow => !!w)
+  return [ws.session, ws.weekly, ...ws.model, ...ws.other.filter((w) => !!w.scope)].filter((w): w is AccountWindow => !!w)
     .sort((x, y) => (knownLeftPct(a.usage, x, now) ?? Infinity) - (knownLeftPct(a.usage, y, now) ?? Infinity))[0];
 }
 
@@ -183,6 +188,11 @@ export function AccountTile({ account: a, now }: { account: AccountView; now: nu
   const modelRows = ws.model.length ? [] : clockRows(a.clock, now).filter((r) => r.kind === "weekly_model");
   const agents = a.machines.reduce((n, m) => n + m.agents.length, 0);
   const host = a.usage_host ?? a.machines[0]?.hostname ?? "the machine with this login";
+  const cloudText = cloudUsageLine(a.cloud_usage);
+  const fullWindowResets = (a.usage?.windows ?? [])
+    .filter((w) => knownLeftPct(a.usage, w, now) === 0 && w.resets_at !== null && w.resets_at > now)
+    .map((w) => w.resets_at as number);
+  const exhaustedUntil = usageUntil(a.usage) ?? (fullWindowResets.length ? Math.max(...fullWindowResets) : null);
   return (
     <article className={`acct-tile is-${badge}${agents ? "" : " is-idle"}`} data-provider={a.provider} aria-label={`${PROVIDER_NAME[a.provider]} account ${a.label}: ${STATE_TEXT[badge]}`}>
       <RememberedDetails id={`account-${a.key}`} className="acct-tile-details" summary={<>
@@ -200,6 +210,8 @@ export function AccountTile({ account: a, now }: { account: AccountView; now: nu
       <span className="acct-compact-bars">
         {a.compute ? (
           <span className="tnum muted">{computeLine(a.compute)}</span>
+        ) : cloudText ? (
+          <span className="tnum muted">{cloudText}</span>
         ) : (
           <>
             <span className={`acct-meter is-compact ${levelOf(state, ws.session, sessionLeft)}`}>5-hour: {sessionLeft !== null ? `${sessionLeft}% left` : "—"}<span className="acct-bar" aria-hidden="true"><span className="acct-fill" style={{ width: `${sessionLeft ?? 0}%` }} /></span></span>
@@ -235,8 +247,8 @@ export function AccountTile({ account: a, now }: { account: AccountView; now: nu
           {state === "exhausted" && (
             <div className="acct-note acct-note-bad" role="status">
               <strong>Limit reached.</strong>{" "}
-              {usageUntil(a.usage) !== null
-                ? <>Usable again <ResetAt at={usageUntil(a.usage) as number} now={now} text={resetText(usageUntil(a.usage) as number, now).replace("resets ", "")} />.</>
+              {exhaustedUntil !== null
+                ? <>Usable again <ResetAt at={exhaustedUntil} now={now} text={resetText(exhaustedUntil, now).replace("resets ", "")} />.</>
                 : "Reset time not reported."}
             </div>
           )}
@@ -257,13 +269,19 @@ export function AccountTile({ account: a, now }: { account: AccountView; now: nu
               <strong>Colab compute:</strong> {computeLine(a.compute)}
             </div>
           )}
-          {(!a.compute || ws.session || ws.weekly) && (
+          {cloudText && (
+            <div className="acct-note acct-note-info tnum" role="status">
+              <strong>{a.provider === "kaggle" ? "Kaggle compute" : "Modal usage"}:</strong> {cloudText}
+            </div>
+          )}
+          {((!a.compute && !a.cloud_usage) || ws.session || ws.weekly) && (
             <>
-              {(ws.session || !ws.weekly) && <UsageMeter account={a} window={ws.session} label={ws.session ? windowLabel(ws.session) : "5-hour"} now={now} remembered={remembered("session")} />}
-              {(ws.weekly || !ws.session) && <UsageMeter account={a} window={ws.weekly} label="Weekly" now={now} remembered={remembered("weekly")} />}
+              {(ws.session || (!ws.weekly && !a.cloud_usage)) && <UsageMeter account={a} window={ws.session} label={ws.session ? windowLabel(ws.session) : "5-hour"} now={now} remembered={remembered("session")} />}
+              {(ws.weekly || (!ws.session && !a.cloud_usage)) && <UsageMeter account={a} window={ws.weekly} label="Weekly" now={now} remembered={remembered("weekly")} />}
             </>
           )}
           {ws.model.map((w) => <UsageMeter key={w.scope ?? "model"} account={a} window={w} label={windowLabel(w)} now={now} thin />)}
+          {ws.other.filter((w) => !!w.scope).map((w) => <UsageMeter key={`other-${w.scope}`} account={a} window={w} label={windowLabel(w)} now={now} />)}
           {modelRows.map((r) => (
             <UsageMeter key={r.scope ?? "model"} account={a} window={undefined} label={r.label} now={now} thin remembered={clockFor(a.clock, r)} />
           ))}
@@ -303,9 +321,18 @@ export function AccountMini({ account: a, now }: { account: AccountView; now: nu
           {state !== "ok" && <StateBadge state={state} />}
         </span>
         <span className="acct-mini-bars">
-          {/* The windows the provider reports (Codex may report only the weekly one); both, unknown, when none. */}
-          {(ws.session || !ws.weekly) && <span className="acct-mini-row"><span className="acct-mini-k">5h</span><UsageMeter account={a} window={ws.session} label="5-hour" now={now} compact /></span>}
-          {(ws.weekly || !ws.session) && <span className="acct-mini-row"><span className="acct-mini-k">wk</span><UsageMeter account={a} window={ws.weekly} label="Weekly" now={now} compact /></span>}
+          {cloudUsageLine(a.cloud_usage) ? (
+            <>
+              <span className="muted tnum truncate">{cloudUsageLine(a.cloud_usage)}</span>
+              {ws.weekly && <span className="acct-mini-row"><span className="acct-mini-k">wk</span><UsageMeter account={a} window={ws.weekly} label="Weekly" now={now} compact /></span>}
+            </>
+          ) : (
+            <>
+              {/* The windows the provider reports (Codex may report only the weekly one); both, unknown, when none. */}
+              {(ws.session || (!ws.weekly && !a.cloud_usage)) && <span className="acct-mini-row"><span className="acct-mini-k">5h</span><UsageMeter account={a} window={ws.session} label="5-hour" now={now} compact /></span>}
+              {(ws.weekly || (!ws.session && !a.cloud_usage)) && <span className="acct-mini-row"><span className="acct-mini-k">wk</span><UsageMeter account={a} window={ws.weekly} label="Weekly" now={now} compact /></span>}
+            </>
+          )}
         </span>
       </span>
     </a>
@@ -317,12 +344,28 @@ export function AccountChip({ account: a, now, labelled }: { account: AccountVie
   const state = displayState(a.usage, now);
   const w = tightest(a, now);
   const left = w ? knownLeftPct(a.usage, w, now) : null;
+  const knownCloud = state === "ok" || state === "exhausted" || state === "stale";
+  const chipText = state === "relogin"
+    ? "re-login"
+    : left !== null
+      ? `${left}% left`
+      : knownCloud && a.cloud_usage
+        ? (a.cloud_usage.metered_usd !== undefined
+          ? `$${a.cloud_usage.metered_usd.toFixed(2)}`
+          : a.cloud_usage.active_jobs > 0
+            ? `${a.cloud_usage.active_jobs} active`
+            : state === "stale" ? "stale" : "live")
+        : knownCloud && a.compute
+          ? `${Math.round(a.compute.ccu_balance)} CCU`
+          : "unknown";
   return (
     <span className={`acct-chip is-${state} ${levelOf(state, w, left)}`} data-provider={a.provider} title={`${PROVIDER_NAME[a.provider]} ${a.label}: ${usageLine(a, now)}`}>
       <span className="acct-chip-mono" aria-hidden="true">{PROVIDER_MONOGRAM[a.provider]}</span>
       {labelled && <span className="acct-chip-label truncate" aria-hidden="true">{a.label}</span>}
-      <span className="acct-chip-bar" aria-hidden="true"><span className="acct-fill" style={{ width: `${left ?? 0}%` }} /></span>
-      <span className="tnum">{state === "relogin" ? "re-login" : left === null ? "unknown" : `${left}% left`}</span>
+      {(left !== null || (!a.cloud_usage && !a.compute)) && (
+        <span className="acct-chip-bar" aria-hidden="true"><span className="acct-fill" style={{ width: `${left ?? 0}%` }} /></span>
+      )}
+      <span className="tnum">{chipText}</span>
       <span className="sr-only">{` ${PROVIDER_NAME[a.provider]} account ${a.label}, ${usageLine(a, now)}`}</span>
     </span>
   );

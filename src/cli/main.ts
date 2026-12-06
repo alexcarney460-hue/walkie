@@ -106,8 +106,8 @@ team
   ssh status [--wait] [--json]             is owner SSH ready here: server on, owner key installed, tunnel open (--wait: up to a minute)
 switching accounts at usage limits (your own logins, in this machine's encrypted vault)
   claude [args…] · codex [args…] · agy [args…]   the real CLI on a vaulted or network-leased account (claude/codex auto-switch on limits)
-  accounts add claude|codex|kimi|google|agy  store a login (claude: setup-token; codex/kimi: device login; google: --agy | --login | colab-cli token)
-           [--account <id>] [--email you@x.com] [--plan <name>] [--region global|mainland-cn for kimi] [--agy|--login|--token-file f for google]
+  accounts add claude|codex|kimi|google|agy|kaggle|modal  store a login (claude: setup-token; codex/kimi: device login; google: --agy|--login|colab; kaggle/modal: API token)
+           [--account <id>] [--email you@x.com] [--plan <name>] [--token-file f] [--modal-profile p] [--credit-limit usd] [--region global|mainland-cn] [--agy|--login]
   accounts import [--provider claude|codex] [--yes]   import tracked logins on this machine into the vault
   accounts auto-import on|off             let the daemon import new local logins automatically (person-only; off by default)
   accounts vault [--json]                  the vault: accounts, policy, sessions on each

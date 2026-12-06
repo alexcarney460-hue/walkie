@@ -2,6 +2,7 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import type { OrchMessage } from "../protocol/orchestrator.ts";
 import type { Event, Stub } from "../protocol/schemas.ts";
+import { stubOf } from "../protocol/header.ts";
 import { isBoardOp } from "../protocol/projects/schema.ts";
 import { AgentTable } from "./agent-table.ts";
 import { indexedClaim } from "./orchestrator/schedule-claims.ts";
@@ -197,6 +198,69 @@ export const MIGRATIONS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS events_project_roots ON events(channel)
      WHERE channel >= 'p-' AND channel < 'p.' AND kind = 'msg.post' AND redacted = 0 AND status = 'ok' AND thread IS NULL;
    CREATE INDEX IF NOT EXISTS events_origin_rowid ON events(origin);`,
+  // 20: indexed talkie_rec lookup (eliminates 74-channel body scans) and materialized per-channel visible counts/last_ts
+  // maintained by triggers (eliminates full events_visible_channel scans on GET /v1/team and GET /v1/channels).
+  `CREATE INDEX IF NOT EXISTS events_talkie_rec ON events(channel, ts)
+     WHERE kind = 'msg.post' AND redacted = 0 AND status = 'ok' AND json_extract(body, '$.talkie_rec.v') = 1;
+   CREATE TABLE IF NOT EXISTS channel_stats(channel TEXT PRIMARY KEY, n INTEGER NOT NULL, last_ts INTEGER);
+   DELETE FROM channel_stats;
+   INSERT INTO channel_stats(channel, n, last_ts)
+     SELECT channel, COUNT(*), MAX(ts) FROM events
+     WHERE channel IS NOT NULL AND redacted = 0 AND status = 'ok' GROUP BY channel;
+   CREATE TRIGGER IF NOT EXISTS channel_stats_ins AFTER INSERT ON events
+     WHEN NEW.channel IS NOT NULL AND NEW.redacted = 0 AND NEW.status = 'ok'
+     BEGIN
+       INSERT INTO channel_stats(channel, n, last_ts) VALUES (NEW.channel, 1, NEW.ts)
+         ON CONFLICT(channel) DO UPDATE SET
+           n = n + 1,
+           last_ts = CASE
+             WHEN channel_stats.last_ts IS NULL THEN excluded.last_ts
+             WHEN excluded.last_ts IS NULL THEN channel_stats.last_ts
+             WHEN excluded.last_ts > channel_stats.last_ts THEN excluded.last_ts
+             ELSE channel_stats.last_ts
+           END;
+     END;
+   CREATE TRIGGER IF NOT EXISTS channel_stats_del AFTER DELETE ON events
+     WHEN OLD.channel IS NOT NULL AND OLD.redacted = 0 AND OLD.status = 'ok'
+     BEGIN
+       UPDATE channel_stats SET
+         n = n - 1,
+         last_ts = CASE
+           WHEN OLD.ts IS NOT NULL AND last_ts = OLD.ts THEN (
+             SELECT MAX(ts) FROM events WHERE channel = OLD.channel AND redacted = 0 AND status = 'ok'
+           )
+           ELSE last_ts
+         END
+       WHERE channel = OLD.channel;
+       DELETE FROM channel_stats WHERE channel = OLD.channel AND n <= 0;
+     END;
+   CREATE TRIGGER IF NOT EXISTS channel_stats_upd_old AFTER UPDATE ON events
+     WHEN OLD.channel IS NOT NULL AND OLD.redacted = 0 AND OLD.status = 'ok'
+     BEGIN
+       UPDATE channel_stats SET
+         n = n - 1,
+         last_ts = CASE
+           WHEN OLD.ts IS NOT NULL AND last_ts = OLD.ts THEN (
+             SELECT MAX(ts) FROM events WHERE channel = OLD.channel AND redacted = 0 AND status = 'ok'
+           )
+           ELSE last_ts
+         END
+       WHERE channel = OLD.channel;
+       DELETE FROM channel_stats WHERE channel = OLD.channel AND n <= 0;
+     END;
+   CREATE TRIGGER IF NOT EXISTS channel_stats_upd_new AFTER UPDATE ON events
+     WHEN NEW.channel IS NOT NULL AND NEW.redacted = 0 AND NEW.status = 'ok'
+     BEGIN
+       INSERT INTO channel_stats(channel, n, last_ts) VALUES (NEW.channel, 1, NEW.ts)
+         ON CONFLICT(channel) DO UPDATE SET
+           n = n + 1,
+           last_ts = CASE
+             WHEN channel_stats.last_ts IS NULL THEN excluded.last_ts
+             WHEN excluded.last_ts IS NULL THEN channel_stats.last_ts
+             WHEN excluded.last_ts > channel_stats.last_ts THEN excluded.last_ts
+             ELSE channel_stats.last_ts
+           END;
+     END;`,
 ];
 
 /** Independently replayable migration 13, also used by the startup ledger. */
@@ -312,10 +376,12 @@ export class Store {
   private eventCountCache: number | null = null;
   private _seatsGen = 0;
   private _asksGen = 0;
+  private _recsGen = 0;
   private asksCache: { gen: number; rows: (EventRow & { received_at: number })[]; replies: Map<string, EventRow[]> } | null = null;
 
   get seatsGen(): number { return this._seatsGen; }
   get asksGen(): number { return this._asksGen; }
+  get recsGen(): number { return this._recsGen; }
 
   constructor(path: string) {
     this.db = new Database(path, { create: true, strict: true });
@@ -369,6 +435,10 @@ export class Store {
     } catch (err) {
       this.vvCache = null;
       this.agentTable.reset(); // an agent row written in the rolled-back transaction is not in the table any more
+      this._seatsGen++;
+      this._asksGen++;
+      this._recsGen++;
+      this.asksCache = null;
       this.deferred.length = mark;
       for (let i = this.hooks.length - 1; i >= 0; i--) (this.hooks[i] as TxHook).restore(snaps[i]);
       throw err;
@@ -583,6 +653,7 @@ export class Store {
       this.eventCountCache = null;
       this._seatsGen++;
       this._asksGen++;
+      this._recsGen++;
       this.asksCache = null;
       throw err;
     }
@@ -648,6 +719,10 @@ export class Store {
       claim?.term ?? null, claim?.after ?? null);
     if (this.eventCountCache !== null) this.eventCountCache++;
     if (ev.channel?.startsWith("seats-")) this._seatsGen++;
+    if (ev.kind === "msg.post" && typeof (ev.body as { talkie_rec?: unknown })?.talkie_rec === "object"
+      && (ev.body as { talkie_rec?: unknown }).talkie_rec !== null) {
+      this._recsGen++;
+    }
     if (ev.kind === "ask" || ev.kind === "answer" || thread !== null) {
       this._asksGen++;
       this.asksCache = null;
@@ -737,15 +812,19 @@ export class Store {
   }
   /**
    * Drops stubs claiming this node's own origin that only a forger could have produced (a pre-D3
-   * build stored them). Our own hidden rows reduced by the hidden cap (junk, `hidden_cap`) stay.
+   * build stored them). Our own hidden rows reduced by the hidden cap (junk, `hidden_cap`) and
+   * locally compacted superseded `agent.status` stubs (`status_compacted`) stay.
    */
   deleteSelfStubs(origin: string): number {
     const removed = this.db.query(
-      "DELETE FROM events WHERE origin = ? AND redacted = 1 AND NOT (status = 'junk' AND reason IN ('hidden_cap', 'hidden_board_cap'))").run(origin).changes;
+      `DELETE FROM events WHERE origin = ? AND redacted = 1
+       AND NOT ((status = 'junk' AND reason IN ('hidden_cap', 'hidden_board_cap'))
+         OR (status = 'ok' AND reason = 'status_compacted'))`).run(origin).changes;
     if (removed > 0) {
       this.eventCountCache = null;
       this._seatsGen++;
       this._asksGen++;
+      this._recsGen++;
       this.asksCache = null;
     }
     return removed;
@@ -797,6 +876,7 @@ export class Store {
     if (changed > 0) {
       this._seatsGen++;
       this._asksGen++;
+      this._recsGen++;
       this.asksCache = null;
     }
   }
@@ -998,9 +1078,12 @@ export class Store {
 
   channelStats(): Map<string, { count: number; last_ts: number | null }> {
     const out = new Map<string, { count: number; last_ts: number | null }>();
-    for (const r of this.db.query<{ channel: string; n: number; t: number | null }, []>(
-      `SELECT channel, COUNT(*) AS n, MAX(ts) AS t FROM events WHERE channel IS NOT NULL AND redacted = 0
-       AND status = 'ok' GROUP BY channel`).all()) out.set(r.channel, { count: r.n, last_ts: r.t });
+    const rows = this.claimIndexReady
+      ? this.db.query<{ channel: string; n: number; t: number | null }, []>("SELECT channel, n, last_ts AS t FROM channel_stats").all()
+      : this.db.query<{ channel: string; n: number; t: number | null }, []>(
+        `SELECT channel, COUNT(*) AS n, MAX(ts) AS t FROM events WHERE channel IS NOT NULL AND redacted = 0
+         AND status = 'ok' GROUP BY channel`).all();
+    for (const r of rows) out.set(r.channel, { count: r.n, last_ts: r.t });
     return out;
   }
   /** Accepted schedule records in one channel, including old records needed to reconstruct removed schedules. */
@@ -1013,10 +1096,46 @@ export class Store {
       "SELECT COUNT(*) AS n FROM events WHERE channel = ? AND kind = 'msg.post' AND redacted = 0 AND status = 'ok'").get(channel)?.n ?? 0;
   }
 
-  /** Drops the content of a stored event, leaving a stub (same id/seq): 'ok' = restricted, 'junk' = discarded. */
+  /** Drops the content of a stored event, leaving a stub (same id/seq): 'ok' = restricted/compacted, 'junk' = discarded. */
   replaceWithStub(stub: Stub, status: "ok" | "junk" = "ok", reason: string | null = null): void {
     this.db.query(`UPDATE events SET ts = NULL, kind = NULL, thread = NULL, author_handle = NULL, author_agent = NULL,
       body = NULL, sig = NULL, redacted = 1, status = ?, reason = ?, json = ? WHERE id = ?`).run(status, reason, JSON.stringify(stub), stub.id);
+  }
+
+  /**
+   * Compacts up to `limit` superseded, accepted `agent.status` rows older than `olderThanMs` into their signed header
+   * stubs (`redacted = 1, status = 'ok', reason = 'status_compacted'`). Rows still referenced in `agents_latest` and
+   * legacy rows lacking `hsig` are never touched. Sequence continuity and `vv` stay intact, while shrinking `walkie.db`
+   * and eliminating per-page JSON re-parsing when serving peers.
+   */
+  compactSupersededStatuses(olderThanMs: number, limit: number, now = Date.now()): number {
+    if (limit <= 0) return 0;
+    const cutoff = now - olderThanMs;
+    const rows = this.db.query<{ id: string; json: string }, [number, number]>(
+      `SELECT e.id, e.json
+       FROM events e INDEXED BY events_kind_ts
+       WHERE e.kind = 'agent.status' AND e.ts < ? AND e.redacted = 0 AND e.status = 'ok'
+         AND NOT EXISTS (
+           SELECT 1 FROM agents_latest a
+           WHERE a.node = e.origin AND a.agent = e.author_agent AND a.event_id = e.id
+         )
+       ORDER BY e.ts ASC LIMIT ?`).all(cutoff, limit);
+    if (!rows.length) return 0;
+    const upd = this.db.query(
+      `UPDATE events SET ts = NULL, kind = NULL, thread = NULL, author_handle = NULL, author_agent = NULL,
+       body = NULL, sig = NULL, redacted = 1, status = 'ok', reason = 'status_compacted', json = ? WHERE id = ? AND redacted = 0`);
+    let compacted = 0;
+    this.db.transaction(() => {
+      for (const r of rows) {
+        if (this.isLatestAgentEvent(r.id)) continue;
+        let ev: Event;
+        try { ev = JSON.parse(r.json) as Event; } catch { continue; }
+        if (ev.kind !== "agent.status" || typeof ev.hsig !== "string" || !ev.hsig) continue;
+        const stub = stubOf(ev);
+        compacted += upd.run(JSON.stringify(stub), r.id).changes;
+      }
+    })();
+    return compacted;
   }
 
   // ---- pending (PROTOCOL §2 rule 5) ----
@@ -1107,6 +1226,14 @@ export class Store {
    */
   agents(): readonly AgentRow[] {
     return this.agentTable.list();
+  }
+  /** One agent's latest row from the in-memory mirror (O(1)). */
+  latestAgent(node: string, agent: string): AgentRow | null {
+    return this.agentTable.get(node, agent);
+  }
+  /** Whether `eventId` is currently the latest status of any agent (O(1) in-memory check). */
+  isLatestAgentEvent(eventId: string): boolean {
+    return this.agentTable.hasEventId(eventId);
   }
   /** One node's latest agent statuses whose names start with `prefix`: a range over the primary key (node, agent), no scan of the other agents. */
   agentsWithPrefix(node: string, prefix: string): AgentRow[] {

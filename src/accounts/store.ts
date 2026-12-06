@@ -10,7 +10,7 @@
 import { closeSync, copyFileSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, writeSync, chmodSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
-import { AccountCompute, AccountProvider, AccountUsage } from "../protocol/accounts.ts";
+import { AccountCompute, AccountProvider, AccountUsage, CloudUsage } from "../protocol/accounts.ts";
 
 /** Accounts kept per machine, in memory and in the file alike (least recently seen dropped first). */
 export const MAX_RECORDS = 64;
@@ -36,6 +36,8 @@ export const RecordRow = z.object({
   clock: z.array(z.unknown()).optional().catch(undefined),
   /** Bundled account compute summary (Google Colab CCUs & active VMs). */
   compute: AccountCompute.optional().catch(undefined),
+  /** Cloud GPU/compute usage summary (Kaggle weekly GPU/TPU hours, Modal billing & active jobs). */
+  cloud_usage: CloudUsage.optional().catch(undefined),
 });
 export type RecordRow = z.infer<typeof RecordRow>;
 

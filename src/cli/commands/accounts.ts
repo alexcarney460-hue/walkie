@@ -1,7 +1,7 @@
 // walkie accounts [--json]: the team's provider accounts (Claude, Codex, Kimi, Grok) and how much usage each has
 // left, pooled across every machine (ACCOUNTS-1 phase 1, watch-only; no token is ever part of the answer).
 import {
-  absTime, AVAILABLE_UNCONFIRMED, checkText, clockAvailability, clockRows, clockText, computeLine, displayState, durationShort, initials, knownLeftPct, mainWindows, meterLevel, meterlessWaiting,
+  absTime, AVAILABLE_UNCONFIRMED, checkText, clockAvailability, clockRows, clockText, cloudUsageLine, computeLine, displayState, durationShort, initials, knownLeftPct, mainWindows, meterLevel, meterlessWaiting,
   PROVIDER_NAME, reloginStep, resetWhen, STALE_MS, usageUntil, windowLabel, windowResetAt, windowResetWhen, windowReason,
 } from "../../protocol/accounts-format.ts";
 import type { AccountView, AccountWindow } from "../../protocol/accounts.ts";
@@ -49,7 +49,7 @@ function clockLines(a: AccountView, now: number, tz?: string): string[] {
 
 export function renderAccounts(list: AccountView[], now = Date.now(), tz?: string): string {
   if (!list.length) {
-    return `No accounts recorded yet. They appear once a Claude Code, Codex, Kimi, Grok or Google session/login is present on a teammate's machine\n${c.dim("(discovery must be on: \"discover_agents\" and \"accounts\" in ~/.walkie/config.json).")}`;
+    return `No accounts recorded yet. They appear once a Claude Code, Codex, Kimi, Grok, Google, Kaggle or Modal session/login is present on a teammate's machine\n${c.dim("(discovery must be on: \"discover_agents\" and \"accounts\" in ~/.walkie/config.json).")}`;
   }
   const lines: string[] = [];
   for (const a of list) {
@@ -63,7 +63,8 @@ export function renderAccounts(list: AccountView[], now = Date.now(), tz?: strin
     }
     const leases = a.leases ?? [];
     if (a.vault || leases.length) {
-      const pol = a.vault ? `switchable (${a.vault.policy}${a.vault.share_with?.length ? ` with ${a.vault.share_with.join(", ")}` : ""})` : "";
+      const vaultWord = a.provider === "kaggle" || a.provider === "modal" ? "vaulted" : "switchable";
+      const pol = a.vault ? `${vaultWord} (${a.vault.policy}${a.vault.share_with?.length ? ` with ${a.vault.share_with.join(", ")}` : ""})` : "";
       const who = leases.length ? `${leases.length} session${leases.length === 1 ? "" : "s"}: ${leases.slice(0, 4).map((l) => `${l.handle}/${l.hostname}${l.agent ? ` ${l.agent}` : ""}`).join(", ")}` : "";
       lines.push(`  ${c.dim(safeTerm([pol, who].filter(Boolean).join(" · ")))}`);
     }
@@ -71,6 +72,11 @@ export function renderAccounts(list: AccountView[], now = Date.now(), tz?: strin
     else if (a.claimed_by?.length) lines.push(`  ${c.dim(`also reported by ${safeTerm(a.claimed_by.join(", "))} (unverified for scheduling)`)}`);
     if (a.compute) {
       lines.push(`  ${pad("Colab compute", 18)} ${c.green(safeTerm(computeLine(a.compute)))}`);
+    }
+    const cloudLine = a.cloud_usage && st !== "relogin" ? cloudUsageLine(a.cloud_usage) : "";
+    if (cloudLine) {
+      const cloudLabel = a.provider === "kaggle" ? "Kaggle compute" : "Modal usage";
+      lines.push(`  ${pad(cloudLabel, 18)} ${c.green(safeTerm(cloudLine))}`);
     }
     const readingMachine = a.machines.find((m) => (a.usage_node_id ? m.node_id === a.usage_node_id : m.hostname === a.usage_host && m.usage?.at === a.usage?.at));
     const reader = readingMachine && a.owners.length > 1 ? `${readingMachine.handle}/${readingMachine.hostname}` : a.usage_host;
@@ -95,8 +101,14 @@ export function renderAccounts(list: AccountView[], now = Date.now(), tz?: strin
     const exhausted = st === "exhausted" ? `  ${c.red("exhausted")}${c.dim(` · ${resetWhen(until, now, tz)}`)}` : "";
     if (exhausted) lines.push(exhausted);
     else if (clockAvailability(a.clock, a.usage, now).kind === "available_unconfirmed") lines.push(clockLines(a, now, tz)[0] as string);
-    const rows: Array<[string, AccountWindow | undefined]> = [["5-hour", ws.session], ["Weekly", ws.weekly], ...ws.model.map((w) => [windowLabel(w), w] as [string, AccountWindow])];
-    for (const [label, w] of rows) if (w || label !== "5-hour" || ws.weekly) lines.push(`  ${pad(safeTerm(label), 18)} ${bar(a, w, now, tz)}`);
+    const scopedOther = ws.other.filter((w) => !!w.scope);
+    const rows: Array<[string, AccountWindow | undefined]> = [
+      ...(!a.cloud_usage || ws.session ? [["5-hour", ws.session] as [string, AccountWindow | undefined]] : []),
+      ...(!a.cloud_usage || ws.weekly ? [["Weekly", ws.weekly] as [string, AccountWindow | undefined]] : []),
+      ...ws.model.map((w) => [windowLabel(w), w] as [string, AccountWindow]),
+      ...scopedOther.map((w) => [windowLabel(w), w] as [string, AccountWindow]),
+    ];
+    for (const [label, w] of rows) if (w || (!a.cloud_usage && !a.compute && (label !== "5-hour" || ws.weekly))) lines.push(`  ${pad(safeTerm(label), 18)} ${bar(a, w, now, tz)}`);
     lines.push(age);
   }
   return lines.join("\n");

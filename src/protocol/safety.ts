@@ -83,6 +83,8 @@ const PREFIX_PATTERNS: readonly SecretPattern[] = [
   { type: "grafana_token", re: /\bglsa_[A-Za-z0-9]{20,}_[a-f0-9]{8}/g },
   { type: "twilio_key", re: /\bSK[a-f0-9]{32}\b/g },
   { type: "discord_webhook", re: /(discord(?:app)?\.com\/api\/webhooks\/\d+\/)([A-Za-z0-9_-]{20,})/g, keep: 1 },
+  { type: "kaggle_token", re: /\bKGAT_[A-Za-z0-9_-]{20,}/g },
+  { type: "modal_secret", re: /\bas-[A-Za-z0-9]{20,}\b/g },
 ];
 
 /** Phase 4: credentials by their context (label, flag, header, URL), after the structural pass. */

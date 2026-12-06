@@ -780,7 +780,7 @@ test("grok --version does not freeze the event loop and kills grandchildren on t
   try {
     clearGrokVersionCache();
     const started = Date.now();
-    const probe = await readGrokVersion(bin, { timeoutMs: 350 });
+    const probe = await readGrokVersion(bin, { timeoutMs: 800 });
     const elapsed = Date.now() - started;
     clearInterval(timer);
     expect(probe.kind).toBe("timeout");
@@ -788,7 +788,12 @@ test("grok --version does not freeze the event loop and kills grandchildren on t
     expect(ticks).toBeGreaterThan(2);
     const pid = Number(readFileSync(grand, "utf8").trim());
     let alive = true;
-    try { process.kill(pid, 0); } catch { alive = false; }
+    const reapDeadline = Date.now() + 500;
+    for (;;) {
+      try { process.kill(pid, 0); } catch { alive = false; break; }
+      if (Date.now() >= reapDeadline) break;
+      await Bun.sleep(10);
+    }
     expect(alive).toBe(false);
   } finally {
     clearInterval(timer);

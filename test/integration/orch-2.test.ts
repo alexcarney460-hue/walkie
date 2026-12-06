@@ -69,7 +69,7 @@ beforeAll(async () => {
   const orchestrator = {
     // A Claude login without looking for one: the real check asks this machine's Keychain (tests never touch it).
     logins: async () => ({ found: ["claude" as const], claude: "env" as const }),
-    autoCheckMs: 500, restartBaseMs: 50, restartMaxMs: 200, statusThrottleMs: 50,
+    autoCheckMs: 500, leaseRenewMs: 2_000, restartBaseMs: 50, restartMaxMs: 200, statusThrottleMs: 50,
     env: { ...process.env, PATH: `${FAKE_DIR}:${dirname(process.execPath)}:/usr/bin:/bin`, FAKE_CLAUDE_STATE: state, FAKE_CLAUDE_LOG: launches,
       CLAUDE_CODE_OAUTH_TOKEN: "fake-test-token" },
     shellUser: { ready: () => true, socketRoot: c.root, runner, runtime,
@@ -288,7 +288,7 @@ describe("ORCH-2 models", () => {
     await launchedAfter(n0);
     const n1 = countLaunches();
     const { message } = await person().orchestratorSay("slow please"); // a new conversation: a fresh Claude session
-    await waitFor(async () => countLaunches() > n1 && (await person().orchestrator()).local.state === "working", { what: "working" });
+    await waitFor(async () => countLaunches() > n1 && (await person().orchestrator()).local.state === "working", { what: "working", timeoutMs: 20_000 });
     const session1 = await sessionOf();
     const n = countLaunches();
     const v = await person().orchestratorModel("haiku");

@@ -8,6 +8,7 @@ import { AccountTile, effectiveAccountState, inUse, type BadgeState } from "../c
 import { AccountRefreshError } from "../components/AccountRefreshError.tsx";
 import { PoolBanner, PoolPanel } from "../components/AccountsPool.tsx";
 import { GoogleComputePanel } from "../components/GoogleComputePanel.tsx";
+import { KaggleQuotaPanel } from "../components/KaggleQuotaPanel.tsx";
 import { RememberedDetails } from "../components/RememberedDetails.tsx";
 import { ErrorBoundary } from "../components/ErrorBoundary.tsx";
 import { PageHeader } from "../components/Shell.tsx";
@@ -161,6 +162,7 @@ export function Accounts() {
       {displayAccounts.length > 0 && <PoolPanel accounts={accounts} nodes={nodes} pool={accountsPool} now={now} />}
       </RememberedDetails>
       <ErrorBoundary scope="item" name="Google compute panel"><GoogleComputePanel /></ErrorBoundary>
+      <ErrorBoundary scope="item" name="Kaggle quota panel" resetKeys={[displayAccounts, now]}><KaggleQuotaPanel accounts={displayAccounts} now={now} /></ErrorBoundary>
       {displayAccounts.length > 0 && (
         <div className="segmented acct-filter" role="radiogroup" aria-label="Show">
           {FILTERS.map((f) => (
@@ -173,7 +175,7 @@ export function Accounts() {
       )}
       {displayAccounts.length === 0 ? (
         <EmptyState title="No accounts recorded yet">
-          <p>An account appears as soon as a Claude Code, Codex, Kimi, Grok or Google session/login runs on a teammate's machine. Its usage is read on that machine and shared here.</p>
+          <p>An account appears as soon as a Claude Code, Codex, Kimi, Grok, Google, Kaggle or Modal session/login runs on a teammate's machine. Its usage is read on that machine and shared here.</p>
         </EmptyState>
       ) : shown.length === 0 ? (
         <EmptyState title="Nothing matches">

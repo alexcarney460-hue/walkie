@@ -33,7 +33,7 @@ export function tailscaleEnv(env: NodeJS.ProcessEnv = process.env): Record<strin
   return { ...out, TAILSCALE_BE_CLI: "1" };
 }
 
-async function run(bin: string, args: string[], timeoutMs = 5_000): Promise<{ code: number; out: string; err: string }> {
+async function run(bin: string, args: string[], timeoutMs = 10_000): Promise<{ code: number; out: string; err: string }> {
   const proc = Bun.spawn([bin, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: tailscaleEnv() });
   const timer = setTimeout(() => proc.kill(), timeoutMs);
   try {

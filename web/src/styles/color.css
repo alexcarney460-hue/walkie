@@ -14,6 +14,8 @@
 .rt-local { --rt: var(--h-local); }
 [data-provider="grok"], .acct-p-grok { --rt: var(--h-grok); }
 .rt-gemini, [data-provider="google"], .acct-p-google { --rt: var(--h-google); }
+[data-provider="kaggle"], .acct-p-kaggle { --rt: var(--h-kaggle); }
+[data-provider="modal"], .acct-p-modal { --rt: var(--h-modal); }
 
 /* ---- accent: primary actions, selection, focus, links ---- */
 .btn-primary {

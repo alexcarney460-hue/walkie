@@ -602,11 +602,16 @@ else echo '${flags}'; fi`);
 test("probe decodes split UTF-8 independently across stdout and stderr with one shared byte cap", async () => {
   const { root, home } = fixture(), env = ossEnvironment(root, "/usr/bin:/bin");
   const bin = binary(home, "printf '\\342'; sleep 0.02; printf 'stderr\\n' >&2; sleep 0.02; printf '\\202\\254 stdout\\n'");
-  const output = await boundedOssProbe(bin, [], env, new AbortController().signal, 500);
+  const output = await boundedOssProbe(bin, [], env, new AbortController().signal, 2_000);
   expect(output).toContain("€ stdout\n"); expect(output).toContain("stderr\n"); expect(output).not.toContain("�");
   const reverse = binary(home, "printf '\\342' >&2; sleep 0.02; printf 'stdout\\n'; sleep 0.02; printf '\\202\\254 stderr\\n' >&2");
-  const other = await boundedOssProbe(reverse, [], env, new AbortController().signal, 500);
+  const other = await boundedOssProbe(reverse, [], env, new AbortController().signal, 2_000);
   expect(other).toContain("€ stderr\n"); expect(other).toContain("stdout\n"); expect(other).not.toContain("�");
-  await expect(boundedOssProbe(reverse, [], env, new AbortController().signal, 500, 10)).rejects.toThrow("bound");
+  await expect(boundedOssProbe(reverse, [], env, new AbortController().signal, 2_000, 10)).rejects.toThrow("bound");
   expect(await boundedOssProbe(binary(home, "printf 'plain exact\\n'; printf 'error exact\\n' >&2"), [], env, new AbortController().signal)).toBe("plain exact\nerror exact\n");
+});
+
+test("macOS ps inventory accepts negative nobody UID (-2)", () => {
+  const inv = darwinInventoryFromPs("  10106     1 10106      0    -2 S    Fri Dec  4 15:23:35 2026    \n");
+  expect(inv.get(10106)).toMatchObject({ pid: 10106, ppid: 1, pgid: 10106, sess: 0, uid: -2, stat: "S" });
 });

@@ -635,8 +635,13 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
     })
     : null;
   sampler?.start();
-  // Expires stale held events (unknown origins after 1 h, the rest after 24 h) and drains ready ones.
-  const housekeeping = setInterval(() => trackOp("housekeeping", () => core.drainPending()), 5 * 60_000);
+  // Expires stale held events (unknown origins after 1 h, the rest after 24 h), drains ready ones, and
+  // incrementally compacts superseded agent.status rows older than 24 h into signed header stubs to keep walkie.db lean.
+  const housekeeping = setInterval(() => trackOp("housekeeping", () => {
+    core.drainPending();
+    const compacted = store.compactSupersededStatuses(24 * 60 * 60 * 1_000, 1_000);
+    if (compacted > 0) log.info("status_events_compacted", { compacted });
+  }), 5 * 60_000);
   // Names the operation behind any event-loop stall in the log (DAEMON-STALL-1).
   watchdog = startWatchdog(log);
   // The plan-clock floor moves at least hourly (audit M4); this node's integration slots on the chain

@@ -96,6 +96,7 @@ describe("peer API retry", () => {
     await kira.start();
     await waitFor(() => kira.d.peerPort !== null, { what: "peer API up", timeoutMs: 10_000 });
     expect(s.ident().calls).toBeGreaterThanOrEqual(4);
+    await kira.d.core.log.flush?.();
     const log = logOf(kira);
     expect(log).toContain("tailscale_unavailable");
     expect(log).toContain("peer_api_disabled");
@@ -161,7 +162,7 @@ describe("peer API retry", () => {
       ip = "::1";
       await waitFor(() => owen.d.core.roster.nodes.get(owen.d.nodeId)?.ip === "::1", { what: "authority re-pinned itself" });
       expect(owen.d.core.roster.nodes.get(owen.d.nodeId)?.port).toBe(owen.d.peerPort as number);
-      expect(logOf(owen)).toContain("node_repinned");
+      await waitFor(() => logOf(owen).includes("node_repinned"), { what: "node_repinned logged" });
     } finally {
       await c2.close();
     }

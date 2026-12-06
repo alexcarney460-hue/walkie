@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
+import { runAsPerson } from "../helpers/person-cli.ts";
 
 const main = join(import.meta.dir, "../../src/cli/main.ts");
 const args = join(import.meta.dir, "../../src/cli/args.ts");
@@ -45,11 +46,11 @@ test("top-level agent handler wraps unwrapped memory errors once", () => {
   }
 });
 
-test("person CLI errors retain their ordinary wording", () => {
-  const result = Bun.spawnSync([process.execPath, main, "memory", "invalid"], {
-    stdout: "pipe", stderr: "pipe", timeout: 5_000,
+test("person CLI errors retain their ordinary wording", async () => {
+  const result = await runAsPerson([process.execPath, main, "memory", "invalid"], {
+    PATH: process.env.PATH ?? "",
   });
-  expect(result.exitCode).toBe(1);
-  expect(result.stderr.toString()).toContain("memory command must be");
-  expect(result.stderr.toString()).not.toContain("<walkie-message");
+  expect(result.code).toBe(1);
+  expect(result.err).toContain("memory command must be");
+  expect(result.err).not.toContain("<walkie-message");
 });

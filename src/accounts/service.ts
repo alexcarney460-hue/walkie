@@ -14,13 +14,15 @@ import { existsSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  AccountsSnapshot, MAX_ACCOUNT_AGENTS, MAX_ACCOUNTS_PER_NODE, type AccountCompute, type AccountSummary,
+  AccountsSnapshot, MAX_ACCOUNT_AGENTS, MAX_ACCOUNTS_PER_NODE, type AccountCompute, type AccountSummary, type CloudUsage,
 } from "../protocol/accounts.ts";
 import { scrubMessage } from "../integrations/scrub.ts";
 import type { Logger } from "../daemon/logger.ts";
 import { blockClaudeKeychain, claudeFingerprint, claudeFingerprintFrom, guardedClaudeKeychain, identifyClaude, KEYCHAIN_SERVICE, readClaudeToken, systemKeychain, type KeychainReader } from "./adapters/claude.ts";
 import { codexAuthSnapshot, identifyCodex } from "./adapters/codex.ts";
 import { hasLocalAgyLogin, hasLocalGoogleLogin, identifyGoogle, localAgyLoginDir, localColabTokenPath, localGeminiAccountsPath, localGoogleLoginDir } from "./adapters/google.ts";
+import { hasLocalKaggleLogin, identifyKaggle, localKaggleDir } from "./adapters/kaggle.ts";
+import { discoverLocalModalDirs, identifyModal, type ModalRunner } from "./adapters/modal.ts";
 import { ResetAttempts, type Attempt } from "./attempts.ts";
 import {
   keepAside, leftoverCorrupt, LEDGER_FILE, markCorruptChecked, MAX_RECORDS, readAccountsFile, readLedgerFile, writeAccountsFile, writeLedgerFile,
@@ -117,6 +119,8 @@ export interface AccountsOptions {
   /** Other machines' current fingerprints. */
   remoteFingerprints?: () => readonly RemoteFingerprint[];
   importNotice?: (text: string) => void;
+  /** Injectable Modal CLI runner (for tests; defaults to local `modal` binary). */
+  modalRunner?: ModalRunner;
 }
 
 /** Why a reset or refresh request was refused before anything happened (the route maps it to an HTTP status). */
@@ -169,6 +173,8 @@ interface Rec {
   resetClock: readonly ResetClock[];
   /** Bundled account compute summary (Google Colab CCUs & active VMs). */
   compute?: AccountCompute;
+  /** Cloud GPU/compute usage summary (Kaggle weekly GPU/TPU hours, Modal billing & active jobs). */
+  cloudUsage?: CloudUsage;
 }
 
 
@@ -184,7 +190,7 @@ type DirectResult = PollResult & { fileBacked: boolean };
  * The login a session uses. Any set CLAUDE_CONFIG_DIR / CODEX_HOME is NOT the default login, even when it names the
  * default directory (Opus MED 2): Claude then reads <dir>/.claude.json and its own Keychain item, not ~/.claude.json.
  */
-export function loginFor(s: { runtime: SessionRef["runtime"] | "google"; login_dir?: string }, home: string, allowAgyKeychain?: boolean): Login {
+export function loginFor(s: { runtime: SessionRef["runtime"] | "google" | "kaggle" | "modal"; login_dir?: string }, home: string, allowAgyKeychain?: boolean): Login {
   const def = (name: string) => join(home, name);
   const pick = (name: string): Login => {
     const dir = s.login_dir ? resolve(s.login_dir) : def(name);
@@ -198,6 +204,8 @@ export function loginFor(s: { runtime: SessionRef["runtime"] | "google"; login_d
     return { provider: "google", dir, isDefault: !s.login_dir };
   }
   if (s.runtime === "google") return { provider: "google", dir: s.login_dir ? resolve(s.login_dir) : localGoogleLoginDir(home), isDefault: !s.login_dir };
+  if (s.runtime === "kaggle") return { provider: "kaggle", dir: s.login_dir ? resolve(s.login_dir) : localKaggleDir(home), isDefault: !s.login_dir };
+  if (s.runtime === "modal") return { provider: "modal", dir: s.login_dir ? resolve(s.login_dir) : (discoverLocalModalDirs(home)[0] ?? join(home, ".modal.toml")), isDefault: !s.login_dir };
   return { provider: "grok", dir: def(".grok"), isDefault: true };
 }
 
@@ -245,6 +253,9 @@ export class AccountsService {
   private readonly savedVaultClocks = new Map<string, readonly ResetClock[]>();
   /** Saved bundled compute summaries of vault accounts from accounts.json. */
   private readonly savedVaultCompute = new Map<string, AccountCompute>();
+  /** Saved cloud GPU/compute usage summaries of vault accounts from accounts.json. */
+  private readonly savedVaultCloudUsage = new Map<string, CloudUsage>();
+  private readonly modalRunner?: ModalRunner;
   private lastLeases = "";
   private readonly teamPolicy: () => TeamPolicyAd | null;
   private readonly poolOn: () => boolean;
@@ -277,6 +288,7 @@ export class AccountsService {
     this.poolOn = opts.poolOn ?? (() => false);
     this.remoteFingerprints = opts.remoteFingerprints ?? (() => []);
     this.importNotice = opts.importNotice ?? (() => undefined);
+    this.modalRunner = opts.modalRunner;
     this.file = join(walkieHome, "accounts.json");
     this.walkieHome = walkieHome;
     this.renewalFailures = readRenewalFailures(walkieHome);
@@ -343,6 +355,12 @@ export class AccountsService {
     if (login.provider === "google") {
       return identifyGoogle(login, this.home, this.walkieHome, { allowKeychain: this.allowAgyKeychain });
     }
+    if (login.provider === "kaggle") {
+      return identifyKaggle(login, this.home, this.walkieHome);
+    }
+    if (login.provider === "modal") {
+      return identifyModal(login, this.home, this.walkieHome);
+    }
     const file = login.provider === "claude" ? (login.isDefault ? join(this.home, ".claude.json") : join(login.dir, ".claude.json"))
       : login.provider === "codex" ? join(login.dir, "auth.json")
       : login.provider === "kimi" ? kimiCredentialsPath(login)
@@ -368,10 +386,11 @@ export class AccountsService {
     return real ? { provider: ident.provider, id: real.id, label: real.label, plan: real.plan } : ident;
   }
 
-  /** The account a login belongs to right now (from its files; Kimi/Google through the alias map). */
+  /** The account a login belongs to right now (from its files; Kimi/Google/Kaggle/Modal through the alias map). */
   private currentIdentity(login: Login, now: number): Identity | null {
     const raw = this.identify(login, now);
-    return raw && (raw.provider === "kimi" || raw.provider === "google") ? this.resolveKimi(raw) : raw;
+    return raw && (raw.provider === "kimi" || raw.provider === "google" || raw.provider === "kaggle" || raw.provider === "modal")
+      ? this.resolveKimi(raw) : raw;
   }
 
   /** "Token login" for sessions on an environment token: one per provider on this machine, never polled. */
@@ -382,8 +401,14 @@ export class AccountsService {
   /** Whether the record's login still belongs to its account (else it is not polled, and a raced result is dropped). */
   private bound(rec: Rec, now: number): boolean {
     if (rec.identity.tokenLogin) return false;
-    if (rec.login.vault && (rec.identity.provider === "kimi" || rec.identity.provider === "google")) return true; // /me or /userinfo checks the current token on every poll
-    if (rec.identity.pending) return true; // a provisional Kimi/Google id is the login itself
+    if (rec.login.vault && (rec.identity.provider === "kimi" || rec.identity.provider === "google" || rec.identity.provider === "kaggle" || rec.identity.provider === "modal")) return true;
+    if (rec.identity.provider === "kaggle") {
+      return hasLocalKaggleLogin(this.home);
+    }
+    if (rec.identity.provider === "modal") {
+      return discoverLocalModalDirs(this.home).includes(rec.login.dir);
+    }
+    if (rec.identity.pending) return true; // a provisional id is the login itself
     if (rec.identity.provider === "google") {
       return existsSync(localColabTokenPath(this.home)) || existsSync(localGeminiAccountsPath(this.home)) || hasLocalAgyLogin(this.home, { allowKeychain: this.allowAgyKeychain });
     }
@@ -427,7 +452,7 @@ export class AccountsService {
       // The same credential is already represented by its vault record. Claude too (round 7, Kimi): a vault setup-token
       // and a direct login of the same account cannot be told apart by digest, so the vault record stands and only its
       // lastSeen moves; a direct record would otherwise flip with the vault one every discovery pass.
-      if (vaultEntry && !login.vault && (vaultEntry.provider === "claude" || vaultEntry.provider === "google" || (vaultEntry.provider === "codex" && !superseded))) {
+      if (vaultEntry && !login.vault && (vaultEntry.provider === "claude" || vaultEntry.provider === "google" || vaultEntry.provider === "kaggle" || vaultEntry.provider === "modal" || (vaultEntry.provider === "codex" && !superseded))) {
         if (prev?.login.vault) this.records.set(ident.id, { ...prev, lastSeen: now, ...(ident.provider === "claude" ? { directLogin: login } : {}) });
         continue;
       }
@@ -514,6 +539,8 @@ export class AccountsService {
       this.sweepSharedSessions();
       this.syncVault();
       this.syncLocalGoogle();
+      this.syncLocalKaggle();
+      this.syncLocalModal();
       await this.importNewLogins();
       this.syncLeases();
       this.syncTeamPolicy();
@@ -751,6 +778,7 @@ export class AccountsService {
     const polled = directRead ? own as PollResult : await pollAccount(rec.identity.provider, rec.login, rec.identity, rec.reading, rec.backoffMs, {
       fetch: this.fetchFn, keychain: this.keychain, now, keychainBlockedUntil: this.keychainBlockedUntil, tokenSkips: rec.skips,
       home: this.home, walkieHome: this.walkieHome, allowAgyKeychain: this.allowAgyKeychain,
+      ...(this.modalRunner ? { modalRunner: this.modalRunner } : {}),
       ...(rec.identity.provider === "codex" ? { codexVaultRoot: join(this.walkieHome, "vault", "codex") } : {}),
       ...(rec.passiveBlocked ? { passiveBlocked: true } : {}),
       ...(vaultId && this.vault ? { vaultToken: { read: () => (this.vault as VaultSource).claudeToken(vaultId), expiresAt: entry?.expires_at ?? null } } : {}),
@@ -833,14 +861,17 @@ export class AccountsService {
     const droppedPassive = passiveBlocked && current.reading?.source === "session";
     const resetClock = mergeClock(droppedPassive ? [] : current.resetClock, clockFromReading(appliedReading), after);
     const resetPoll = nextResetPollAt(resetClock, appliedReading ?? current.reading, after);
+    const clearCloud = appliedReading?.state === "relogin" || appliedReading?.reason === "no_token";
+    const nextCloudUsage = clearCloud ? undefined : (res.cloudUsage ?? current.cloudUsage);
     const next: Rec = {
       ...current, reading: appliedReading ?? (droppedPassive ? null : current.reading),
       ...(res.compute ? { compute: res.compute } : current.compute ? { compute: current.compute } : {}),
+      cloudUsage: nextCloudUsage,
       ...(passiveBlocked ? { passiveBlocked: true } : {}), backoffMs: repeatedRelogin ? reloginBackoff : res.backoffMs, skips, unbound: false,
       resetClock,
       nextAt: held ? cadenceAt : Math.min(cadenceAt, reread || Infinity, resetPoll ?? Infinity), notBefore: held ? cadenceAt : 0, rereadAt: reread,
     };
-    if (res.identity?.provider === "kimi" || res.identity?.provider === "google") this.kimiAnswered(current, next, res.identity);
+    if (res.identity?.provider === "kimi" || res.identity?.provider === "google" || res.identity?.provider === "kaggle" || res.identity?.provider === "modal") this.kimiAnswered(current, next, res.identity);
     else if (res.identity?.provider === "codex" && res.identity.id === current.identity.id && !this.bound(current, after)) this.unbound(current, after);
     else if (res.identity?.provider === "codex" && res.identity.id === current.identity.id) this.records.set(rec.identity.id, { ...next, identity: { ...current.identity, label: res.identity.label } });
     else if (!this.bound(current, after)) this.unbound(current, after); // the login changed during the request: dropped
@@ -856,11 +887,15 @@ export class AccountsService {
    */
   private kimiAnswered(current: Rec, next: Rec, real: Identity): void {
     const oldId = current.identity.id;
+    const keepLabel = (base: string, incoming: string) => (base.includes("@") && !incoming.includes("@") ? base : incoming);
     if (current.login.vault) {
-      this.records.set(oldId, { ...next, identity: { ...real, id: oldId, plan: current.identity.plan ?? real.plan } });
+      this.records.set(oldId, { ...next, identity: { ...real, id: oldId, label: keepLabel(current.identity.label, real.label), plan: current.identity.plan ?? real.plan } });
       return;
     }
-    if (real.id === oldId) { this.records.set(oldId, { ...next, identity: { ...real, plan: current.identity.plan ?? real.plan } }); return; }
+    if (real.id === oldId) {
+      this.records.set(oldId, { ...next, identity: { ...real, label: keepLabel(current.identity.label, real.label), plan: current.identity.plan ?? real.plan } });
+      return;
+    }
     const provisional = this.identify(current.login, this.clock());
     if (provisional?.pending) this.kimiAliases = { ...this.kimiAliases, [provisional.id]: { id: real.id, label: real.label, plan: real.plan } };
     const target = this.records.get(real.id);
@@ -868,13 +903,14 @@ export class AccountsService {
     else this.records.set(oldId, { ...current, agents: [], nextAt: this.clock() + POLL_MS, unbound: true });
     this.records.set(real.id, {
       ...next,
-      identity: { ...real, plan: target?.identity.plan ?? real.plan },
+      identity: { ...real, label: keepLabel(target?.identity.label ?? current.identity.label, real.label), plan: target?.identity.plan ?? real.plan },
       reading: next.reading,
       login: target?.login.vault ? target.login : current.login,
       agents: [...new Set([...(target?.agents ?? []), ...current.agents])].sort(),
       lastSeen: Math.max(next.lastSeen, target?.lastSeen ?? 0),
       resetClock: mergeClock(target?.resetClock ?? [], next.resetClock, this.clock()),
       ...(next.compute ? { compute: next.compute } : target?.compute ? { compute: target.compute } : {}),
+      ...(next.cloudUsage ? { cloudUsage: next.cloudUsage } : target?.cloudUsage ? { cloudUsage: target.cloudUsage } : {}),
     });
     this.identityCache.clear();
     this.log.info(current.identity.pending ? "account_identified" : "account_login_changed", { provider: real.provider, account: real.id });
@@ -922,6 +958,83 @@ export class AccountsService {
         resetClock: [],
       }, now));
       this.log.info("account_recorded", { provider: "google", account: ident.id });
+      changed = true;
+    }
+    if (changed) {
+      this.save();
+      this.publish();
+    }
+  }
+
+  /** Records a machine's local Kaggle login (~/.kaggle/access_token or ~/.kaggle/kaggle.json). */
+  private syncLocalKaggle(): void {
+    if (!hasLocalKaggleLogin(this.home)) return;
+    const now = this.clock();
+    const login: Login = { provider: "kaggle", dir: localKaggleDir(this.home), isDefault: true };
+    const ident = this.currentIdentity(login, now);
+    if (!ident) return;
+    const prev = this.records.get(ident.id);
+    if (prev) {
+      if (prev.login.vault) return;
+      if (prev.identity.label !== ident.label || prev.login.dir !== login.dir) {
+        this.records.set(ident.id, { ...prev, identity: ident, login, lastSeen: now });
+        this.save();
+        this.publish();
+      }
+      return;
+    }
+    this.records.set(ident.id, this.withHold({
+      identity: ident,
+      login,
+      agents: [],
+      lastSeen: now,
+      reading: null,
+      nextAt: now,
+      backoffMs: 0,
+      skips: 0,
+      resetClock: [],
+    }, now));
+    this.log.info("account_recorded", { provider: "kaggle", account: ident.id });
+    this.save();
+    this.publish();
+  }
+
+  /** Records a machine's local Modal login(s) (~/.modal.toml profiles and ~/keys/modal-token.env). */
+  private syncLocalModal(): void {
+    const dirs = discoverLocalModalDirs(this.home);
+    if (!dirs.length) return;
+    const dirSet = new Set(dirs);
+    const seenIds = new Set<string>();
+    const now = this.clock();
+    let changed = false;
+    for (const dir of dirs) {
+      const login: Login = { provider: "modal", dir, isDefault: true };
+      const ident = this.currentIdentity(login, now);
+      if (!ident || seenIds.has(ident.id)) continue;
+      seenIds.add(ident.id);
+      const prev = this.records.get(ident.id);
+      if (prev) {
+        if (prev.login.vault) continue;
+        // If two local profiles resolve to the same workspace, keep the existing active dir instead of thrashing.
+        const keepDir = dirSet.has(prev.login.dir) ? prev.login.dir : login.dir;
+        if (prev.identity.label !== ident.label || prev.login.dir !== keepDir) {
+          this.records.set(ident.id, { ...prev, identity: ident, login: { ...login, dir: keepDir }, lastSeen: now });
+          changed = true;
+        }
+        continue;
+      }
+      this.records.set(ident.id, this.withHold({
+        identity: ident,
+        login,
+        agents: [],
+        lastSeen: now,
+        reading: null,
+        nextAt: now,
+        backoffMs: 0,
+        skips: 0,
+        resetClock: [],
+      }, now));
+      this.log.info("account_recorded", { provider: "modal", account: ident.id });
       changed = true;
     }
     if (changed) {
@@ -1203,6 +1316,7 @@ export class AccountsService {
         this.refreshedAt.delete(e.id);
         this.savedVaultReadings.delete(e.id);
         this.savedVaultClocks.delete(e.id);
+        this.savedVaultCloudUsage.delete(e.id);
         clearSessionReading(this.walkieHome, e.id, now);
         writeMark(this.walkieHome, e.id, null, now);
         changed = true;
@@ -1222,6 +1336,7 @@ export class AccountsService {
         // A changed credential starts without the old reset clocks.
         resetClock: replaced ? [] : prev?.resetClock ?? this.savedVaultClocks.get(e.id) ?? clockFromReading(this.savedVaultReadings.get(e.id)),
         ...(prev?.compute ? { compute: prev.compute } : this.savedVaultCompute.has(e.id) ? { compute: this.savedVaultCompute.get(e.id) } : {}),
+        ...(!replaced && prev?.cloudUsage ? { cloudUsage: prev.cloudUsage } : !replaced && this.savedVaultCloudUsage.has(e.id) ? { cloudUsage: this.savedVaultCloudUsage.get(e.id) } : {}),
       };
       this.records.set(e.id, prev ? record : this.withHold(record, now));
       if (!prev) { this.log.info("vault_account_recorded", { provider: e.provider, account: e.id }); changed = true; }
@@ -1508,6 +1623,7 @@ export class AccountsService {
           ...(r.identity.provider === "codex" && !r.login.vault && codexFingerprint(r.login.dir, this.walkieHome) ? { fingerprint: codexFingerprint(r.login.dir, this.walkieHome) as string } : {}),
           ...(!r.identity.tokenLogin && resetClock.length ? { clock: [...resetClock] } : {}),
           ...(r.compute ? { compute: r.compute } : {}),
+          ...(r.cloudUsage ? { cloud_usage: r.cloudUsage } : {}),
         };
       });
     const leases = this.leaseSummaries();
@@ -1573,6 +1689,7 @@ export class AccountsService {
           if (row.gen !== undefined) this.savedVaultGenerations.set(row.id, row.gen);
           this.savedVaultClocks.set(row.id, resetClock);
           if (row.compute) this.savedVaultCompute.set(row.id, row.compute);
+          if (row.cloud_usage) this.savedVaultCloudUsage.set(row.id, row.cloud_usage);
           continue;
         }
         this.records.set(row.id, this.withHold({
@@ -1580,6 +1697,7 @@ export class AccountsService {
           login: { provider: row.provider, dir: row.dir, isDefault: row.is_default },
           agents: [], lastSeen: row.last_seen, reading: row.reading, ...(row.fingerprint ? { fingerprint: row.fingerprint } : {}), ...(row.fingerprint_scheme ? { scheme: row.fingerprint_scheme } : {}), ...(row.passive_blocked ? { passiveBlocked: true } : {}), nextAt: row.token_login ? NEVER : now, backoffMs: 0, skips: 0, resetClock,
           ...(row.compute ? { compute: row.compute } : {}),
+          ...(row.cloud_usage ? { cloudUsage: row.cloud_usage } : {}),
         }, now));
       }
     } else if (existsSync(this.file)) {
@@ -1605,6 +1723,7 @@ export class AccountsService {
       ...(r.passiveBlocked ? { passive_blocked: true } : {}),
       clock: [...r.resetClock],
       ...(r.compute ? { compute: r.compute } : {}),
+      ...(r.cloudUsage ? { cloud_usage: r.cloudUsage } : {}),
     }));
     try {
       writeAccountsFile(this.file, records, this.kimiAliases);

@@ -44,7 +44,7 @@ test("pre.14 upgrade keeps project and origin reads usable across claim-index ba
 
     for (let i = 0; i < 100 && !store.claimIndexReady; i++) await Bun.sleep(5);
     expect(store.claimIndexReady).toBe(true);
-    expect(store.db.query<{ v: number }, []>("SELECT MAX(version) AS v FROM migrations").get()?.v).toBe(19);
+    expect(store.db.query<{ v: number }, []>("SELECT MAX(version) AS v FROM migrations").get()?.v).toBe(20);
     expect(store.db.query<{ name: string }, []>(
       "SELECT name FROM sqlite_master WHERE name IN ('events_project_roots', 'events_origin_rowid') ORDER BY name",
     ).all().map((row) => row.name)).toEqual(["events_origin_rowid", "events_project_roots"]);

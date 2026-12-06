@@ -23,6 +23,15 @@ export interface ServicePlan {
   readonly restart: readonly string[];
 }
 
+export interface ServicePlanOptions {
+  /**
+   * macOS only: headless machines with no GUI login session have no `gui/<uid>` launchd domain;
+   * `LimitLoadToSessionType=Background` lets launchd load the agent in `user/<uid>` while keeping
+   * `ProcessType=Standard` (unthrottled CPU/IO).
+   */
+  readonly headless?: boolean;
+}
+
 /** argv that runs `walkie daemon run` for this install (compiled binary or bun + script). */
 export function daemonCommand(): string[] {
   const script = process.argv[1];
@@ -34,9 +43,10 @@ function xml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-function launchdPlan(cmd: string[], home: string, env: Record<string, string>): ServicePlan {
+function launchdPlan(cmd: string[], home: string, env: Record<string, string>, headless = false): ServicePlan {
   const path = join(homedir(), "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
   const envXml = Object.entries(env).map(([k, v]) => `      <key>${xml(k)}</key><string>${xml(v)}</string>`).join("\n");
+  const sessionXml = headless ? "\n    <key>LimitLoadToSessionType</key><string>Background</string>" : "";
   const content = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -53,18 +63,19 @@ ${envXml}
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>5</integer>
-    <key>ProcessType</key><string>${PROCESS_TYPE}</string>
+    <key>ProcessType</key><string>${PROCESS_TYPE}</string>${sessionXml}
     <key>StandardOutPath</key><string>${xml(join(home, "logs", "daemon.out"))}</string>
     <key>StandardErrorPath</key><string>${xml(join(home, "logs", "daemon.out"))}</string>
   </dict>
 </plist>
 `;
   const uid = String(process.getuid?.() ?? 501);
+  const domain = headless ? `user/${uid}` : `gui/${uid}`;
   return {
     platform: "launchd", path, content,
-    load: [["launchctl", "bootstrap", `gui/${uid}`, path]],
-    unload: [["launchctl", "bootout", `gui/${uid}/${LAUNCHD_LABEL}`]],
-    restart: ["launchctl", "kickstart", "-k", `gui/${uid}/${LAUNCHD_LABEL}`],
+    load: [["launchctl", "bootstrap", domain, path]],
+    unload: [["launchctl", "bootout", `${domain}/${LAUNCHD_LABEL}`]],
+    restart: ["launchctl", "kickstart", "-k", `${domain}/${LAUNCHD_LABEL}`],
   };
 }
 
@@ -98,14 +109,25 @@ WantedBy=default.target
   };
 }
 
-export function planService(home: string, platform: NodeJS.Platform = process.platform): ServicePlan {
+export function planService(home: string, platform: NodeJS.Platform = process.platform, opts: ServicePlanOptions = {}): ServicePlan {
   const cmd = daemonCommand();
   // Fixed, minimal PATH: the service must not inherit an interactive shell's (session-specific) PATH.
   // Tailscale is found via its app path on macOS or these dirs on Linux.
   const env: Record<string, string> = { WALKIE_HOME: home, PATH: SERVICE_PATH };
-  if (platform === "darwin") return launchdPlan(cmd, home, env);
+  if (platform === "darwin") return launchdPlan(cmd, home, env, opts.headless === true);
   if (platform === "linux") return systemdPlan(cmd, home, env);
   throw new Error(`service install is not supported on ${platform}; run: walkie daemon start`);
+}
+
+/** True when macOS currently has a logged-in GUI session (`gui/<uid>`) for this user. */
+export async function hasGuiSession(uid = String(process.getuid?.() ?? 501)): Promise<boolean> {
+  if (process.platform !== "darwin") return false;
+  try {
+    const p = Bun.spawn(["launchctl", "print", `gui/${uid}`], { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
+    return (await p.exited) === 0;
+  } catch {
+    return false;
+  }
 }
 
 async function runAll(cmds: readonly string[][], ignoreErrors: boolean): Promise<void> {
@@ -120,20 +142,32 @@ async function runAll(cmds: readonly string[][], ignoreErrors: boolean): Promise
 
 /** Writes the unit and loads it. With dryRun, returns the plan without touching anything. */
 export async function installService(home: string, dryRun: boolean): Promise<ServicePlan> {
-  const plan = planService(home);
+  const headless = process.platform === "darwin" ? !(await hasGuiSession()) : false;
+  const plan = planService(home, process.platform, { headless });
   if (dryRun) return plan;
   mkdirSync(dirname(plan.path), { recursive: true });
   mkdirSync(join(home, "logs"), { recursive: true, mode: 0o700 });
-  if (existsSync(plan.path)) await runAll(plan.unload, true);
+  if (existsSync(plan.path)) {
+    const uid = String(process.getuid?.() ?? 501);
+    const unloads = plan.platform === "launchd"
+      ? [["launchctl", "bootout", `gui/${uid}/${LAUNCHD_LABEL}`], ["launchctl", "bootout", `user/${uid}/${LAUNCHD_LABEL}`]]
+      : plan.unload;
+    await runAll(unloads, true);
+  }
   writeFileSync(plan.path, plan.content, { mode: 0o644 });
   await runAll(plan.load, false);
   return plan;
 }
 
 export async function uninstallService(home: string, dryRun: boolean): Promise<ServicePlan> {
-  const plan = planService(home);
+  const headless = process.platform === "darwin" ? !(await hasGuiSession()) : false;
+  const plan = planService(home, process.platform, { headless });
   if (dryRun) return plan;
-  await runAll(plan.unload, true);
+  const uid = String(process.getuid?.() ?? 501);
+  const unloads = plan.platform === "launchd"
+    ? [["launchctl", "bootout", `gui/${uid}/${LAUNCHD_LABEL}`], ["launchctl", "bootout", `user/${uid}/${LAUNCHD_LABEL}`]]
+    : plan.unload;
+  await runAll(unloads, true);
   rmSync(plan.path, { force: true });
   if (plan.platform === "systemd") await runAll([["systemctl", "--user", "daemon-reload"]], true);
   return plan;

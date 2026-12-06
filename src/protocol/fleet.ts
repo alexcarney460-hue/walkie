@@ -68,10 +68,10 @@ export function mergeFleetAccounts(list: readonly AccountView[], now = Date.now(
   const byId = new Map<string, AccountView>();
   const score = (a: AccountView) => {
     const u = a.usage;
-    if (u && (u.state === "ok" || u.state === "exhausted") && (u.windows.length || u.state === "exhausted") && (now - u.at <= UNKNOWN_MS || u.check_reason === "rate_limited" || (u.state === "exhausted" && (usageUntil(u) ?? u.at + 60 * 60_000) > now))) return now - u.at <= STALE_MS ? 3 : 2;
+    if (u && (u.state === "ok" || u.state === "exhausted") && (u.windows.length || u.state === "exhausted" || !!a.compute || !!a.cloud_usage) && (now - u.at <= UNKNOWN_MS || u.check_reason === "rate_limited" || (u.state === "exhausted" && (usageUntil(u) ?? u.at + 60 * 60_000) > now))) return now - u.at <= STALE_MS ? 3 : 2;
     return u?.state === "relogin" && now - u.at <= 30 * 60_000 ? 2 : 0;
   };
-  const generic = (label: string) => / account(?: · pooled)?$/.test(label) && !label.includes("@");
+  const labelRank = (label: string) => (label.includes("@") ? 2 : / account(?: · pooled)?$/.test(label) ? 0 : 1);
   for (const a of list) {
     const key = `${a.provider}:${a.id}`;
     const prev = byId.get(key);
@@ -88,7 +88,7 @@ export function mergeFleetAccounts(list: readonly AccountView[], now = Date.now(
     const owners = [...new Set([...prev.owners, ...a.owners])];
     byId.set(key, {
       ...prev,
-      label: generic(prev.label) && !generic(a.label) ? a.label : prev.label,
+      label: labelRank(a.label) > labelRank(prev.label) ? a.label : prev.label,
       plan: prev.plan ?? a.plan,
       owners,
       claimed_by: [...new Set([...prev.claimed_by, ...a.claimed_by])].filter((h) => !owners.includes(h)),
@@ -100,12 +100,14 @@ export function mergeFleetAccounts(list: readonly AccountView[], now = Date.now(
       vault: order !== 0 || changed ? (newer ? a.vault ?? null : prev.vault ?? null) : prev.vault ?? a.vault,
       leases: [...(prev.leases ?? []), ...(a.leases ?? [])],
       clock: order !== 0 || changed ? (newer ? a.clock ?? [] : prev.clock ?? []) : clock,
+      compute: order !== 0 || changed ? (newer ? a.compute : prev.compute) : (newer && a.compute ? a.compute : prev.compute ?? a.compute),
+      cloud_usage: order !== 0 || changed ? (newer ? a.cloud_usage : prev.cloud_usage) : (newer && a.cloud_usage ? a.cloud_usage : prev.cloud_usage ?? a.cloud_usage),
     });
   }
   return [...byId.values()].map((v) => {
     const authority = credentialAuthority(v.machines);
     if (authority !== "ambiguous") return v;
-    return { ...v, usage: null, usage_host: null, usage_node_id: null, clock: [], vault: null };
+    return { ...v, usage: null, usage_host: null, usage_node_id: null, clock: [], vault: null, compute: undefined, cloud_usage: undefined };
   }).sort((a, b) => a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
 }
 

@@ -2,12 +2,13 @@
 // start and stop take --json: one result object on stdout (src/cli/json-result.ts), prose on stderr.
 import { spawn } from "node:child_process";
 import { noteChildProcess } from "../../daemon/adopted-zombies.ts";
-import { existsSync, openSync, readFileSync } from "node:fs";
+import { existsSync, openSync, readFileSync, statSync } from "node:fs";
 import { WalkieClient } from "../../client/index.ts";
 import { runForeground } from "../../daemon/main.ts";
 import { defaultHome, ensureHome, pathsFor } from "../../daemon/paths.ts";
 import { daemonCommand, installService, uninstallService, type ServicePlan } from "../../daemon/service.ts";
-import { bool, need, UsageError } from "../args.ts";
+import { Store } from "../../daemon/store.ts";
+import { bool, int, need, UsageError } from "../args.ts";
 import { EXIT, type Ctx } from "../context.ts";
 import { c } from "../format.ts";
 import { runJsonCommand, type JsonOutcome } from "../json-result.ts";
@@ -157,8 +158,49 @@ function describe(plan: ServicePlan, verb: string, dry: boolean): string {
   return lines.join("\n");
 }
 
+async function compact(ctx: Ctx): Promise<number> {
+  const paths = pathsFor(defaultHome());
+  if (!existsSync(paths.db)) {
+    ctx.out(ctx.json ? JSON.stringify({ compacted: 0, vacuumed: false }) : `no database at ${paths.db}`);
+    return EXIT.ok;
+  }
+  const ageHours = int(ctx.args, "age-hours", 24) ?? 24;
+  if (!Number.isFinite(ageHours) || ageHours < 0) throw new UsageError("--age-hours must be a non-negative integer");
+  const vacuum = bool(ctx.args, "vacuum");
+  const running = (await up()).ok;
+  if (vacuum && running) {
+    ctx.err(c.red("cannot --vacuum while the daemon is running (stop the daemon first)"));
+    return EXIT.error;
+  }
+  const beforeBytes = statSync(paths.db).size;
+  const store = new Store(paths.db);
+  let total = 0;
+  try {
+    const ageMs = ageHours * 3_600_000;
+    const now = Date.now();
+    for (;;) {
+      const n = store.compactSupersededStatuses(ageMs, 2_000, now);
+      if (n === 0) break;
+      total += n;
+    }
+    if (vacuum) {
+      store.db.exec("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+    }
+  } finally {
+    store.close();
+  }
+  const afterBytes = statSync(paths.db).size;
+  if (ctx.json) {
+    ctx.out(JSON.stringify({ compacted: total, vacuumed: vacuum, before_bytes: beforeBytes, after_bytes: afterBytes }));
+    return EXIT.ok;
+  }
+  const mb = (n: number) => `${(n / 1_048_576).toFixed(1)} MB`;
+  ctx.out(`${c.green("compacted")} ${total.toLocaleString()} superseded status events (${mb(beforeBytes)} → ${mb(afterBytes)}${vacuum ? ", vacuumed" : ""})`);
+  return EXIT.ok;
+}
+
 export async function daemon(ctx: Ctx): Promise<number> {
-  const sub = need(ctx.args, 0, "subcommand (start|stop|status|run|install|uninstall)");
+  const sub = need(ctx.args, 0, "subcommand (start|stop|status|run|install|uninstall|compact)");
   const dry = bool(ctx.args, "dry-run");
   switch (sub) {
     case "start": return ctx.json ? runJsonCommand(ctx, "daemon start", start) : (await start(ctx)).exit;
@@ -169,6 +211,7 @@ export async function daemon(ctx: Ctx): Promise<number> {
     case "run": await runForeground(); return EXIT.ok;
     case "install": ctx.out(describe(await installService(defaultHome(), dry), "install", dry)); return EXIT.ok;
     case "uninstall": ctx.out(describe(await uninstallService(defaultHome(), dry), "uninstall", dry)); return EXIT.ok;
+    case "compact": return compact(ctx);
     default: throw new UsageError(`unknown daemon subcommand: ${sub}`);
   }
 }

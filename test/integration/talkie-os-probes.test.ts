@@ -34,7 +34,7 @@ beforeAll(async () => {
     SSH_AUTH_SOCK: "/fake/person-agent.sock", AWS_SECRET_ACCESS_KEY: "fake-secret" };
   delete env.CLAUDE_CODE_OAUTH_TOKEN;
   alex = await cluster.add({ name: "alex", login: "alex@example.com", hostname: "alex-mbp", orchestrator: {
-    autoCheckMs: 500, restartBaseMs: 50, restartMaxMs: 200, statusThrottleMs: 50, env,
+    autoCheckMs: 500, leaseRenewMs: 2_000, restartBaseMs: 50, restartMaxMs: 200, statusThrottleMs: 50, env,
     shellUser: { ready: () => helperReady, existing: () => false, privateHome: () => null,
       socketRoot: cluster.root, runner, runtime,
       testEnv: { FAKE_CLAUDE_STATE: state, FAKE_CLAUDE_LOG: launches },

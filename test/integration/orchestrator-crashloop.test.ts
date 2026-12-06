@@ -89,8 +89,8 @@ echo 'fatal: test binary cannot start' >&2; exit 1
   chmodSync(bin, 0o755);
   const launches = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : [];
   const node = await cluster.add({ name: "crashloop-auto", login: "crashloop-auto@example.com", orchestrator: {
-    // autoCheckMs also sets the lease renewal (lease = 2x): at 50 ms a spawn hiccup lapsed it and restarted the host.
-    auto: true, autoCheckMs: 300, restartBaseMs: 20, restartMaxMs: 50,
+    // Keep leadership renewal independent of fast autoCheckMs so a spawn hiccup under load never lapses the lease.
+    auto: true, autoCheckMs: 300, leaseRenewMs: 5_000, restartBaseMs: 20, restartMaxMs: 50,
     logins: async () => ({ found: ["claude"], claude: "cli" }),
     env: { ...process.env, PATH: "/usr/bin:/bin", FAKE_LAUNCH_LOG: log },
   } });
@@ -131,7 +131,7 @@ echo 'fatal: test binary cannot start' >&2; exit 1
   chmodSync(bin, 0o755);
   const launches = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).length : 0;
   const node = await cluster.add({ name: "crashloop-blip", login: "crashloop-blip@example.com", orchestrator: {
-    auto: true, autoCheckMs: 300, restartBaseMs: 400, restartMaxMs: 800,
+    auto: true, autoCheckMs: 300, leaseRenewMs: 5_000, restartBaseMs: 600, restartMaxMs: 1_200,
     logins: async () => ({ found: ["claude"], claude: "cli" }), env: { ...process.env, PATH: "/usr/bin:/bin" },
   } });
   await node.client().init("crashloop-blip-test", "crashloop-blip");
@@ -141,7 +141,10 @@ echo 'fatal: test binary cannot start' >&2; exit 1
   // Each lease loss lands in the backoff after a counted failure (no Claude running), so every launch is a failure:
   // with the count carried on it gives up at five launches; a reset per lease loss would need 2 + 5.
   for (const n of [1, 2]) {
-    await waitFor(async () => launches() >= n && (await node.client("").orchestrator()).local.state === "restarting", { what: `backoff after launch ${n}`, timeoutMs: 15_000 });
+    await waitFor(async () => {
+      const { local } = await node.client("").orchestrator();
+      return launches() >= n && local.restarts >= n && local.state === "restarting";
+    }, { what: `backoff after launch ${n}`, timeoutMs: 15_000 });
     (host as unknown as { leaseLost(): void }).leaseLost(); // the auto check restarts it; the count must carry on
   }
   await waitFor(async () => (await node.client("").orchestrator()).local.state === "failed", { what: "failed after five", timeoutMs: 30_000 });

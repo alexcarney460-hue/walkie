@@ -186,24 +186,30 @@ export function agentsPayload(core: Core, sync: SyncManager, query: AgentQuery =
   return { agents: page, archive, ...rev, total: picked.length, offset, truncated: offset + page.length < picked.length };
 }
 
-/** No real usage window resets further ahead than this from its reading (weekly windows are 7 days). */
+/** No real weekly usage window resets further ahead than this; monthly windows honor window_s up to 35 days. */
 export const MAX_RESET_AHEAD_MS = 8 * 86_400_000;
+const MAX_MONTHLY_RESET_AHEAD_MS = 35 * 86_400_000;
+
+function resetAheadCapMs(windowS: number | null | undefined): number {
+  if (typeof windowS !== "number" || !Number.isFinite(windowS) || windowS <= 7 * 86_400) return MAX_RESET_AHEAD_MS;
+  return Math.max(MAX_RESET_AHEAD_MS, Math.min(MAX_MONTHLY_RESET_AHEAD_MS, windowS * 1000 + 2 * 86_400_000));
+}
 
 /**
  * A usage reading with its times moved onto this node's clock (skew = reporter − ours). A reading dated beyond the
  * allowed clock skew is REJECTED, not clamped (Opus MED 1: clamping kept a far-future reading winning); reset and
- * `until` times are capped at the reading + 8 days.
+ * `until` times are capped at the reading + 8 days (or up to 35 days for explicitly declared monthly windows).
  */
 export function shiftUsage(u: AccountUsage, skewMs: number, now = Date.now()): AccountUsage | null {
   const at = u.at - skewMs;
   if (at > now + FUTURE_SKEW_MS) return null;
-  const limit = Math.max(0, at) + MAX_RESET_AHEAD_MS;
-  const shift = (t: number | null) => (t === null ? null : Math.min(limit, Math.max(0, t - skewMs)));
+  const maxWindowCap = Math.max(MAX_RESET_AHEAD_MS, ...u.windows.map((w) => resetAheadCapMs(w.window_s)));
+  const shiftWithCap = (t: number | null, cap: number) => (t === null ? null : Math.min(Math.max(0, at) + cap, Math.max(0, t - skewMs)));
   // An older peer's placeholder reset is recognised BEFORE shifting (the shift and the clamp of `at` would otherwise
   // hide its exact +60 min signature) and dropped: unknown stays unknown (pre.7 RC delta).
   return {
-    ...u, at: Math.max(0, Math.min(now, at)), until: shift(usageUntil(u)),
-    windows: u.windows.map((w) => ({ ...w, resets_at: shift(w.resets_at) })),
+    ...u, at: Math.max(0, Math.min(now, at)), until: shiftWithCap(usageUntil(u), maxWindowCap),
+    windows: u.windows.map((w) => ({ ...w, resets_at: shiftWithCap(w.resets_at, resetAheadCapMs(w.window_s)) })),
   };
 }
 
@@ -245,8 +251,9 @@ export function accountsView(core: Core, sync: SyncManager, now = Date.now()): A
     const s = self ? undefined : sync.peerState(n.node_id);
     const snap = self ? core.accounts : s?.accounts;
     const googleSnap = self ? undefined : s?.googleAccounts;
-    const allAccounts = [...(snap?.accounts ?? []), ...(googleSnap?.accounts ?? [])];
-    if (!snap && !googleSnap) continue;
+    const cloudSnap = self ? undefined : s?.cloudAccounts;
+    const allAccounts = [...(snap?.accounts ?? []), ...(googleSnap?.accounts ?? []), ...(cloudSnap?.accounts ?? [])];
+    if (!snap && !googleSnap && !cloudSnap) continue;
     const skew = self ? 0 : s?.skewMs ?? 0;
     const online = sync.isOnline(n.node_id, now);
     for (const a of allAccounts) {
@@ -260,6 +267,7 @@ export function accountsView(core: Core, sync: SyncManager, now = Date.now()): A
         ...(a.vault_needs_import ? { vault_needs_import: true } : {}),
         ...(a.fingerprint ? { fingerprint: a.fingerprint } : {}), ...(clock.length ? { clock } : {}),
         ...(a.compute ? { compute: a.compute } : {}),
+        ...(a.cloud_usage ? { cloud_usage: a.cloud_usage } : {}),
       };
       const lastSeen = Math.max(0, Math.min(now, a.last_seen - skew));
       const key = `${member.handle}:${a.id}`;
@@ -270,6 +278,7 @@ export function accountsView(core: Core, sync: SyncManager, now = Date.now()): A
           usage, usage_host: usage ? n.hostname : null, usage_node_id: usage ? n.node_id : null, last_seen: lastSeen, vault: a.vault ?? null, leases: [],
           ...(clock.length ? { clock } : {}),
           ...(a.compute ? { compute: a.compute } : {}),
+          ...(a.cloud_usage ? { cloud_usage: a.cloud_usage } : {}),
         });
         continue;
       }
@@ -279,9 +288,10 @@ export function accountsView(core: Core, sync: SyncManager, now = Date.now()): A
       const order = credentialOrder(machine, selected);
       const changed = previousGeneration !== currentGeneration;
       const newer = order !== 0 ? order > 0 : changed ? (!!currentGeneration && !previousGeneration) || (machine.self && !selected?.self) : fresher(usage, prev.usage, now);
+      const labelRank = (l: string) => (l.includes("@") ? 2 : / account(?: · pooled)?$/.test(l) ? 0 : 1);
       byKey.set(key, {
         ...prev,
-        label: / account(?: · pooled)?$/.test(prev.label) && a.label.includes("@") ? a.label : prev.label,
+        label: labelRank(a.label) > labelRank(prev.label) ? a.label : prev.label,
         plan: prev.plan ?? a.plan,
         machines: [...prev.machines, machine],
         usage: newer ? usage : prev.usage,
@@ -290,7 +300,8 @@ export function accountsView(core: Core, sync: SyncManager, now = Date.now()): A
         last_seen: Math.max(prev.last_seen, lastSeen),
         vault: order !== 0 || changed ? (newer ? a.vault ?? null : prev.vault ?? null) : prev.vault ?? a.vault ?? null,
         ...(order !== 0 || changed ? { clock: newer ? clock : prev.clock ?? [] } : mergedClock(prev.clock ?? [], clock, now)),
-        ...(newer && a.compute ? { compute: a.compute } : prev.compute ? { compute: prev.compute } : a.compute ? { compute: a.compute } : {}),
+        compute: order !== 0 || changed ? (newer ? a.compute : prev.compute) : (newer && a.compute ? a.compute : prev.compute ?? a.compute),
+        cloud_usage: order !== 0 || changed ? (newer ? a.cloud_usage : prev.cloud_usage) : (newer && a.cloud_usage ? a.cloud_usage : prev.cloud_usage ?? a.cloud_usage),
       });
     }
     // ACCOUNTS-2: wrapped sessions on this machine (while it is online), under the account owner's entry. Verified
@@ -326,7 +337,7 @@ export function accountsView(core: Core, sync: SyncManager, now = Date.now()): A
     .map((v) => {
       const authority = credentialAuthority(v.machines);
       return { ...v, claimed_by: (holders.get(v.id) ?? []).filter((h) => !v.owners.includes(h)).sort(),
-        ...(authority === "ambiguous" ? { usage: null, usage_host: null, usage_node_id: null, clock: [], vault: null } : {}) };
+        ...(authority === "ambiguous" ? { usage: null, usage_host: null, usage_node_id: null, clock: [], vault: null, compute: undefined, cloud_usage: undefined } : {}) };
     })
     .sort((a, b) => order(a.provider) - order(b.provider) || a.label.localeCompare(b.label) || a.id.localeCompare(b.id) || a.key.localeCompare(b.key));
 }

@@ -9,7 +9,7 @@
 // defanged (one-line fields), plus a `trust` field per item. A person's terminal (no agent in the
 // environment) sees the usual output.
 import { leftPct, usageUntil } from "../protocol/accounts-format.ts";
-import { AccountCompute, isAccountLabel, MODEL_SCOPE_RE, PLAN_RE, PROVIDERS, UsageReason, type AccountUsage, type AccountView, type ResetClock } from "../protocol/accounts.ts";
+import { AccountCompute, CloudUsage, isAccountLabel, MODEL_SCOPE_RE, PLAN_RE, PROVIDERS, UsageReason, type AccountUsage, type AccountView, type ResetClock } from "../protocol/accounts.ts";
 import { validClock } from "../accounts/clock.ts";
 import type { AgentView, AskView, Event, TeamView } from "../protocol/schemas.ts";
 import { defang, wrapForModel, type WrapSubject } from "../protocol/safety.ts";
@@ -252,7 +252,7 @@ export interface AgentAccountUsage {
 }
 export interface AgentAccountView {
   key: string; id: string; provider: string; label: string | null; plan: string | null; owners: string[]; claimed_by: string[];
-  machines: { node_id: string; hostname: string; handle: string; online: boolean; agents: string[]; usage: AgentAccountUsage | null; compute?: AccountCompute }[];
+  machines: { node_id: string; hostname: string; handle: string; online: boolean; agents: string[]; usage: AgentAccountUsage | null; compute?: AccountCompute; cloud_usage?: CloudUsage }[];
   usage: AgentAccountUsage | null; usage_host: string | null;
   /** The machine whose reading `usage` is (provenance). */
   reported_by: { handle: string; hostname: string; node_id: string } | null;
@@ -260,6 +260,8 @@ export interface AgentAccountView {
   clock: ResetClock[];
   /** Bundled account compute summary (validated numbers and accelerator enums only). */
   compute?: AccountCompute;
+  /** Cloud GPU/compute usage summary (validated numbers and accelerator enums only). */
+  cloud_usage?: CloudUsage;
   trust: Trust;
 }
 
@@ -289,20 +291,28 @@ function safeAccountCompute(c: unknown): AccountCompute | undefined {
   return p.success ? p.data : undefined;
 }
 
+function safeCloudUsage(c: unknown): CloudUsage | undefined {
+  const p = CloudUsage.safeParse(c);
+  return p.success ? p.data : undefined;
+}
+
 export function accountViewJson(a: AccountView): AgentAccountView {
   const machines = (Array.isArray(a.machines) ? a.machines : []).map((m) => {
     const compute = safeAccountCompute(m.compute);
+    const cloudUsage = safeCloudUsage(m.cloud_usage);
     return {
       node_id: defang(m.node_id, 64), hostname: defang(m.hostname, 63), handle: defang(m.handle, 80), online: m.online === true,
       agents: (Array.isArray(m.agents) ? m.agents : []).filter((x): x is string => typeof x === "string" && AGENT_REF.test(x)),
       usage: accountUsageJson(m.usage),
       ...(compute ? { compute } : {}),
+      ...(cloudUsage ? { cloud_usage: cloudUsage } : {}),
     };
   });
   const owner = defang(a.owners?.[0] ?? "", 80);
   const host = typeof a.usage_host === "string" ? defang(a.usage_host, 63) : null;
   const from = a.usage_node_id ? machines.find((m) => m.node_id === a.usage_node_id) : host === null ? undefined : machines.find((m) => m.hostname === host && m.handle === owner);
   const compute = safeAccountCompute(a.compute);
+  const cloudUsage = safeCloudUsage(a.cloud_usage);
   return {
     key: defang(a.key, 120), id: ACCOUNT_ID.test(a.id) ? a.id : "invalid",
     provider: (PROVIDERS as readonly string[]).includes(a.provider) ? a.provider : "unknown",
@@ -313,6 +323,7 @@ export function accountViewJson(a: AccountView): AgentAccountView {
     reported_by: from ? { handle: from.handle, hostname: from.hostname, node_id: from.node_id } : null,
     clock: validClock(a.clock),
     ...(compute ? { compute } : {}),
+    ...(cloudUsage ? { cloud_usage: cloudUsage } : {}),
     trust: "team-member",
   };
 }
@@ -330,7 +341,8 @@ export function accountViewForModel(a: AccountView): AccountView {
     key: j.key, id: j.id, provider: j.provider as AccountView["provider"], label: j.label ?? "(label withheld)", plan: j.plan,
     owners: j.owners, claimed_by: j.claimed_by, usage: usage(j.usage), usage_host: j.usage_host, usage_node_id: j.reported_by?.node_id ?? null, last_seen: num(a.last_seen) ?? 0, clock: j.clock,
     ...(j.compute ? { compute: j.compute } : {}),
-    machines: j.machines.map((m) => ({ node_id: m.node_id, hostname: m.hostname, handle: m.handle, online: m.online, self: false, agents: m.agents, usage: usage(m.usage), ...(m.compute ? { compute: m.compute } : {}) })),
+    ...(j.cloud_usage ? { cloud_usage: j.cloud_usage } : {}),
+    machines: j.machines.map((m) => ({ node_id: m.node_id, hostname: m.hostname, handle: m.handle, online: m.online, self: false, agents: m.agents, usage: usage(m.usage), ...(m.compute ? { compute: m.compute } : {}), ...(m.cloud_usage ? { cloud_usage: m.cloud_usage } : {}) })),
   };
 }
 

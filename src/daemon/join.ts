@@ -1,7 +1,10 @@
 // Joining a team through any member's node: the roster authority admits, every other node
 // answers `not_authority` with the authority's address and the joiner retries there.
 // Over Tailscale the authority admits a whois login on the roster; over Sqwakie Direct, an invite code.
+import { existsSync } from "node:fs";
+import { dirname } from "node:path";
 import type { MeView } from "../protocol/schemas.ts";
+import { saveConfigField } from "./config.ts";
 import type { Core } from "./core.ts";
 import { HttpError } from "./http.ts";
 import { decodeInvite } from "./invite.ts";
@@ -66,6 +69,15 @@ export async function joinTeam(core: Core, sync: SyncManager, client: PeerClient
 /** Admitted by the node at `addr`: take the team id, pull the whole log from it, and start syncing. */
 async function adopt(core: Core, sync: SyncManager, client: PeerClient, addr: PeerAddr, team: string): Promise<JoinResult> {
   core.adoptTeam(team);
+  // Persist Direct transport before pulling a large log: if this machine restarts mid-sync before its own `team.node`
+  // arrives at the tip of the authority log, it must still boot in Direct mode instead of falling back to Tailscale.
+  if (addr.pubkey && !core.config.transport && existsSync(dirname(core.paths.config))) {
+    try {
+      saveConfigField(core.paths.config, "transport", "direct");
+    } catch (err) {
+      core.log.warn("direct_transport_persist_failed", { err: (err as Error).message });
+    }
+  }
   const vv = await client.vv(addr);
   await sync.pullAll(addr, vv.vv);
   // Origins pulled before the founder's were held until the team existed: release them now.

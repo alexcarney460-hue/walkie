@@ -10,7 +10,7 @@
 // (the go-live gate, docs/COMPUTE-GOLIVE.md). Releases before pre.17 never rent (their compute lock is off), so the list
 // holds the compute-capable releases only. Append the new tag in each release prep commit, the one that bumps
 // package.json and DEFAULT_VERSION.
-export const RENTED_MACHINE_RELEASES: readonly string[] = ["v0.2.0-pre.17", "v0.2.0-pre.18", "v0.2.0-pre.19", "v0.2.0-pre.20", "v0.2.0-pre.21", "v0.2.0-pre.22", "v0.2.0-pre.23", "v0.2.0-pre.24", "v0.2.0-pre.25"];
+export const RENTED_MACHINE_RELEASES: readonly string[] = ["v0.2.0-pre.17", "v0.2.0-pre.18", "v0.2.0-pre.19", "v0.2.0-pre.20", "v0.2.0-pre.21", "v0.2.0-pre.22", "v0.2.0-pre.23", "v0.2.0-pre.24", "v0.2.0-pre.25", "v0.2.0-pre.27"];
 
 const ALLOWED: ReadonlySet<string> = new Set(RENTED_MACHINE_RELEASES);
 

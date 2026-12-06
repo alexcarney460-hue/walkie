@@ -193,6 +193,7 @@ describe("approve each machine", () => {
     expect((await b.client().joinLink(res.token)).reason).toBe("pending_approval");
     await maren.client().request("POST", "/v1/team/admit-link", { ...maren.d.core.store.joinRequest(b.d.nodeId, maren.d.core.clock())!, node_id: b.d.nodeId, approve: false });
     await waitFor(() => b.d.core.store.getMeta("link_wait") === null, { what: "the declined machine stops polling" });
+    await b.d.core.log.flush?.();
     expect((await Bun.file(b.d.paths.log).text())).toContain('"link_wait_refused"');
     expect((await Bun.file(b.d.paths.log).text())).toContain('"code":"link_declined"');
     const after = (await maren.client().links()).links.find((x) => x.id === res.id);
